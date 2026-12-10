@@ -1,5 +1,5 @@
 """Regression tests for the deterministic performance-monitoring agent
-(specialists/monitoring.py): daily metrics with missing optional data,
+(specialists/monitoring_agent.py): daily metrics with missing optional data,
 each anomaly detector against a known-answer fixture, consecutive-day
 incident grouping, severity/money-at-risk, recommendations, and
 precision/recall evaluation against a labelled replay.
@@ -9,7 +9,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from specialists import agency_pacing, monitoring
+from specialists import agency_pacing, monitoring_agent as monitoring
 
 AS_OF = date(2026, 1, 20)
 

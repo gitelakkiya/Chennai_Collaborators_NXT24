@@ -106,7 +106,7 @@ CANONICAL_SCHEMAS = {
         "conversions": {"required": False, "aliases": ["conversions", "conv", "conversion"]},
     },
     # Optional incidents/labels sheet for evaluating the deterministic
-    # anomaly detectors against a labelled replay (specialists/monitoring.py).
+    # anomaly detectors against a labelled replay (specialists/monitoring_agent.py).
     "pacing_incidents": {
         "account": {"required": True, "aliases": [
             "campaign", "campaign name", "account name", "account", "io id", "campaign id", "id"]},
