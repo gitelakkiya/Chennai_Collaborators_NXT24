@@ -380,3 +380,92 @@ def test_invalid_manual_row_end_before_start_is_rejected_not_silently_run():
     assert len(errors) == 1
     assert errors[0]["account"] == "Backwards"
     assert any("Start Date" in e for e in errors[0]["errors"])
+
+
+# ---- Regression: manual-entry dtype crash, and robust column/date
+# detection for the real-world "Adidas" bug (header alias + date format
+# not recognized, wrongly reported as "missing") -----------------------
+
+def test_manual_entry_with_timestamp_and_nat_values_never_crashes():
+    """st.data_editor's DateColumn hands back pandas Timestamp/NaT, not
+    plain strings — validate_manual_rows must cope with both without
+    raising (the dashboard crash was a StreamlitAPIException from a badly
+    typed editor DataFrame, but the underlying validation must also be
+    NaT-safe since an empty added row starts out all-NaT)."""
+    manual_raw = [
+        {"Campaign": "Nike", "Start Date": pd.Timestamp("2026-01-01"),
+         "End Date": pd.Timestamp("2026-01-10"), "Total Budget": 1000.0},
+        # A freshly-added, still-blank data_editor row.
+        {"Campaign": None, "Start Date": pd.NaT, "End Date": pd.NaT, "Total Budget": None},
+    ]
+    valid, errors = agency_pacing.validate_manual_rows(manual_raw)
+    assert len(valid) == 1
+    assert valid[0]["account"] == "Nike"
+    assert valid[0]["start_date"] == date(2026, 1, 1)
+    assert len(errors) == 1
+    assert errors[0]["account"] is None
+
+
+def test_setup_column_alias_campaign_end_is_recognized_not_skipped():
+    """Real bug: a Setup sheet with headers 'Campaign', 'Start', 'Campaign
+    End', 'Total Budget' was skipped as 'missing end date' even though the
+    column existed — 'Campaign End' wasn't a recognized alias for
+    end_date. Covers map_setup -> normalize_setup end to end."""
+    from specialists import generic_ingestion
+    setup_sheet = pd.DataFrame([
+        {"Campaign": "Adidas", "Start": "2026-01-01", "Campaign End": "2026-01-10", "Total Budget": 1000},
+    ])
+    wb_bytes = _workbook_bytes({"Setup": setup_sheet})
+    ing = generic_ingestion.load_uploaded_bytes(wb_bytes, "setup.xlsx", sheet_name="Setup")
+
+    mapping, canonical_df = agency_pacing.map_setup(ing)
+    assert canonical_df is not None
+
+    result = agency_pacing.compute_pacing_table(canonical_df, None, as_of=date(2026, 1, 6))
+    assert result["skipped"] == []
+    assert result["rows"][0]["account"] == "Adidas"
+    assert result["rows"][0]["end_date"] == date(2026, 1, 10)
+
+
+def test_setup_date_in_day_month_name_year_format_is_parsed():
+    """'31 Dec 2026' / 'Dec 31 2026' style dates (no slashes) must parse,
+    not fall through to a skipped 'missing end date'."""
+    setup = _setup_df([
+        {"account": "Puma", "start_date": "1 Jan 2026", "end_date": "31 Jan 2026", "total_budget": 1000.0},
+    ])
+    result = agency_pacing.compute_pacing_table(setup, None, as_of=date(2026, 1, 6))
+    assert result["skipped"] == []
+    assert result["rows"][0]["end_date"] == date(2026, 1, 31)
+
+
+def test_setup_single_date_range_column_is_split_into_start_and_end():
+    """A Setup sheet with one 'Flight' column holding both dates must be
+    split into start_date/end_date rather than treated as missing both."""
+    from specialists import generic_ingestion
+    setup_sheet = pd.DataFrame([
+        {"Campaign": "Reebok", "Flight": "01/12/2026 - 31/12/2026", "Total Budget": 1000},
+    ])
+    wb_bytes = _workbook_bytes({"Setup": setup_sheet})
+    ing = generic_ingestion.load_uploaded_bytes(wb_bytes, "setup.xlsx", sheet_name="Setup")
+
+    mapping, canonical_df = agency_pacing.map_setup(ing)
+    assert canonical_df is not None
+    rows = agency_pacing.normalize_setup(canonical_df)
+    assert rows[0]["start_date"] is not None
+    assert rows[0]["end_date"] is not None
+    assert rows[0]["end_date"] > rows[0]["start_date"]
+
+
+def test_skipped_row_shows_the_raw_value_that_failed_to_parse():
+    """A row whose end-date cell holds real but unparseable gibberish must
+    be skipped with the raw value surfaced, not a bare 'missing end date'
+    that implies the column itself was empty."""
+    setup = _setup_df([
+        {"account": "Gibberish Co", "start_date": "2026-01-01", "end_date": "not-a-date", "total_budget": 1000.0},
+    ])
+    result = agency_pacing.compute_pacing_table(setup, None, as_of=date(2026, 1, 6))
+    assert result["rows"] == []
+    skipped = result["skipped"][0]
+    assert "could not parse" in skipped["status"].lower()
+    assert "not-a-date" in skipped["status"]
+    assert skipped["raw_value"] == "not-a-date"

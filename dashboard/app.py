@@ -823,14 +823,23 @@ with _tab_map[TAB_MONITOR]:
         f"tracker {'✅' if tracker_df is not None else '❌'}"
     )
 
+    def _empty_manual_df():
+        return pd.DataFrame({
+            "Campaign*": pd.Series([], dtype="string"),
+            "Start Date*": pd.Series([], dtype="datetime64[ns]"),
+            "End Date*": pd.Series([], dtype="datetime64[ns]"),
+            "Total Budget*": pd.Series([], dtype="float64"),
+            "Platform": pd.Series([], dtype="string"),
+            "Spend till date": pd.Series([], dtype="float64"),
+            "Daily Spend": pd.Series([], dtype="float64"),
+        })
+
     with st.expander("➕ Add campaigns manually", expanded=False):
         st.caption("Campaign, Start Date, End Date, and Total Budget are required (*). Manual rows merge with "
                    "any uploaded rows — a manual row wins over an uploaded row with the same Campaign + Platform.")
-        manual_editor_df = st.data_editor(
-            st.session_state.get("pacing_manual_df", pd.DataFrame(columns=[
-                "Campaign*", "Start Date*", "End Date*", "Total Budget*",
-                "Platform", "Spend till date", "Daily Spend",
-            ])),
+        manual_editor_df = _run_safely(
+            st.data_editor,
+            st.session_state.get("pacing_manual_df", _empty_manual_df()),
             num_rows="dynamic", use_container_width=True, key="pacing_manual_editor",
             column_config={
                 "Start Date*": st.column_config.DateColumn("Start Date*"),
@@ -839,7 +848,11 @@ with _tab_map[TAB_MONITOR]:
                 "Spend till date": st.column_config.NumberColumn("Spend till date"),
                 "Daily Spend": st.column_config.NumberColumn("Daily Spend"),
             },
+            friendly="Could not render the manual-entry table — resetting it.",
         )
+        if manual_editor_df is None:
+            manual_editor_df = _empty_manual_df()
+            st.session_state.pop("pacing_manual_editor", None)
         st.session_state["pacing_manual_df"] = manual_editor_df
 
     manual_valid, manual_errors = [], []

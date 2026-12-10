@@ -69,13 +69,22 @@ CANONICAL_SCHEMAS = {
     "pacing_setup": {
         "account": {"required": True, "aliases": [
             "campaign", "campaign name", "account name", "account", "advertiser"]},
-        "start_date": {"required": True, "aliases": ["start date", "flight start", "start"]},
-        "end_date": {"required": True, "aliases": ["end date", "flight end", "end"]},
+        "start_date": {"required": True, "aliases": [
+            "start date", "flight start", "start", "from", "begin", "begin date", "launch", "launch date"]},
+        "end_date": {"required": True, "aliases": [
+            "end date", "flight end", "end", "to", "until", "campaign end", "finish", "finish date"]},
         "total_budget": {"required": True, "aliases": [
             "total budget", "budget", "flight budget", "booked budget"]},
         "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
         "market": {"required": False, "aliases": ["market", "country", "region"]},
         "brand": {"required": False, "aliases": ["brand"]},
+        # A single column holding both flight dates as a range ("01/12/2026
+        # - 31/12/2026", "1-31 Dec 2026") instead of two separate columns —
+        # optional because most files have start_date/end_date already;
+        # normalize_setup only falls back to this when start/end didn't
+        # parse on their own.
+        "date_range": {"required": False, "aliases": [
+            "flight", "flight dates", "dates", "campaign dates", "duration", "flight period"]},
     },
     "pacing_spend": {
         "day": {"required": True, "aliases": ["day", "date", "spend date"]},

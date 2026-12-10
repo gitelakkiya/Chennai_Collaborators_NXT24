@@ -82,11 +82,20 @@ def _classify_all_sheets(file_bytes: bytes, filename: str) -> dict:
 def map_setup(ing: dict) -> tuple[list[dict], pd.DataFrame | None]:
     """Column-map a detected Setup sheet. Returns (mapping, canonical_df);
     canonical_df is None if required fields are still unmapped (caller must
-    show the mapping editor for confirmation)."""
+    show the mapping editor for confirmation). start_date/end_date are
+    allowed to stay unmapped here if a single date_range column was found
+    instead — normalize_setup splits it — so a mapping editor isn't forced
+    on a file that legitimately has one combined dates column."""
     if ing is None:
         return [], None
     mapping = column_mapping.map_columns(ing["dataframe"], "pacing_setup")
-    missing_required = [m["canonical_field"] for m in mapping if m["required"] and not m["matched_column"]]
+    by_field = {m["canonical_field"]: m for m in mapping}
+    has_range = bool(by_field.get("date_range", {}).get("matched_column"))
+    missing_required = [
+        m["canonical_field"] for m in mapping
+        if m["required"] and not m["matched_column"]
+        and not (has_range and m["canonical_field"] in ("start_date", "end_date"))
+    ]
     if missing_required:
         return mapping, None
     return mapping, column_mapping.apply_mapping(ing["dataframe"], mapping)
@@ -116,13 +125,16 @@ REQUIRED_SETUP_FIELDS = [
 ]
 
 
-def _missing_required_field(s: dict) -> str | None:
+def _missing_required_field(s: dict) -> tuple[str, str] | None:
+    """Returns (field_key, label) for the first required field that's truly
+    empty — never for one that merely failed to parse (that's a parse
+    failure, surfaced with the raw value, not a "missing" skip)."""
     for field, label in REQUIRED_SETUP_FIELDS:
         val = s.get(field)
         if val is None or (isinstance(val, str) and not val.strip()):
-            return label
+            return field, label
     if s["total_budget"] == 0:
-        return "total budget — budget is zero"
+        return "total_budget", "total budget — budget is zero"
     return None
 
 
@@ -131,18 +143,35 @@ def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
     {account, platform, market, brand, start_date, end_date, total_budget}
     (dates/currency parsed via normalization.py; missing/unparseable ->
     None, never silently defaulted). Platform/market/brand are optional and
-    default to None when the column wasn't mapped at all."""
+    default to None when the column wasn't mapped at all. If start/end
+    didn't parse from their own columns but a single date_range column
+    exists ("01/12/2026 - 31/12/2026", "1-31 Dec 2026"), split it and fill
+    in whichever side is still missing. The original raw cell value is
+    kept (start_date_raw/end_date_raw) so a row that still can't be parsed
+    shows what was actually in the file, not just "missing"."""
     if setup_df is None or setup_df.empty:
         return []
+    has_range_col = "date_range" in setup_df.columns
     rows = []
     for _, r in setup_df.iterrows():
-        start = normalization.parse_date_ambiguous(r.get("start_date"))["date"]
-        end = normalization.parse_date_ambiguous(r.get("end_date"))["date"]
+        start_raw = r.get("start_date")
+        end_raw = r.get("end_date")
+        start = normalization.parse_date_ambiguous(start_raw)["date"]
+        end = normalization.parse_date_ambiguous(end_raw)["date"]
+        if (start is None or end is None) and has_range_col and pd.notna(r.get("date_range")):
+            split = normalization.parse_date_range(r.get("date_range"))
+            start = start or split["start"]
+            end = end or split["end"]
+            if start_raw is None or (isinstance(start_raw, float) and pd.isna(start_raw)):
+                start_raw = r.get("date_range")
+            if end_raw is None or (isinstance(end_raw, float) and pd.isna(end_raw)):
+                end_raw = r.get("date_range")
         budget = normalization.parse_currency(r.get("total_budget"))["amount"]
         rows.append({
             "account": r.get("account"), "platform": r.get("platform") or None,
             "market": r.get("market") or None, "brand": r.get("brand") or None,
             "start_date": start, "end_date": end, "total_budget": budget,
+            "start_date_raw": start_raw, "end_date_raw": end_raw, "total_budget_raw": r.get("total_budget"),
             "source": "Uploaded", "manual_spend_till_date": None, "manual_daily_spend": None,
         })
     return rows
@@ -361,9 +390,15 @@ def compute_pacing_table(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame |
     for s in setup_rows:
         missing = _missing_required_field(s)
         if missing:
+            field, label = missing
+            raw_value = s.get(f"{field}_raw") if field in ("start_date", "end_date") else None
+            raw_present = raw_value is not None and not (isinstance(raw_value, float) and pd.isna(raw_value)) \
+                and str(raw_value).strip() != ""
+            status = (f"Skipped - could not parse {label} (raw value: {raw_value!r})" if raw_present
+                      else f"Skipped - missing {label}")
             skipped.append({"account": s.get("account"), "platform": s.get("platform"),
                              "market": s.get("market"), "source": s.get("source", "Uploaded"),
-                             "status": f"Skipped - missing {missing}"})
+                             "raw_value": raw_value if raw_present else None, "status": status})
             continue
         account_spend = _spend_for(clean_spend, s["account"], s.get("platform"))
         row = compute_pacing_row(
