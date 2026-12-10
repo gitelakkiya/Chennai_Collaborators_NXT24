@@ -191,19 +191,37 @@ with st.sidebar:
 
     st.caption(
         "Or run both workflows end to end (QA, pacing, synthetic anomaly "
-        "detection) and fill the approval queue in one step:"
+        "detection) and fill the approval queue in one step. Tries the "
+        "deployed AgentCore runtime first, falls back to the local agent "
+        "if that call fails."
     )
     if st.button("▶️ Run full review", type="primary"):
         with st.spinner("Running QA, pacing, and anomaly detection, then filling the approval queue..."):
-            st.session_state["full_review_result"] = real_governance.run_full_review()
+            from agentcore_client import invoke_orchestrator
+
+            def _local_full_review_agent():
+                from model.load import load_model
+                from agents import SPECIALIST_TOOLS
+                from strands import Agent
+                return Agent(
+                    model=load_model(),
+                    system_prompt="You are the Campaign QA and Monitoring Copilot. "
+                                  "When asked to run a full review, call run_full_review "
+                                  "and report its result summary.",
+                    tools=SPECIALIST_TOOLS,
+                )
+
+            response, path_used = invoke_orchestrator(
+                "Run a full review of the real client files now and report the summary "
+                "(QA fails, pacing lines checked, monitoring findings, approval queue totals).",
+                _local_full_review_agent,
+            )
+            st.session_state["full_review_result"] = {"response": response, "path_used": path_used}
         st.rerun()
     if "full_review_result" in st.session_state:
         r = st.session_state["full_review_result"]
-        st.success(
-            f"QA: {r['qa']['fails']} fail(s) · Pacing: {r['pacing']['lines_checked']} line(s) checked · "
-            f"Monitoring: {r['monitoring']['findings']} finding(s) · "
-            f"Queue: {r['approval_queue']['newly_queued']} new, {r['approval_queue']['already_queued']} already queued."
-        )
+        st.success(f"Ran via **{r['path_used']}**:")
+        st.write(r["response"])
 
     st.divider()
     st.header("Or: use sample data")
@@ -741,9 +759,13 @@ with tab_eval:
 # ---- Copilot Chat ------------------------------------------------------------------
 with tab_chat:
     st.subheader("Ask the copilot about findings")
+    st.caption(
+        "Routes to the deployed AgentCore runtime first; if that call fails "
+        "for any reason, falls back to the same agent running locally. Each "
+        "reply is tagged with which path actually served it."
+    )
 
-    @st.cache_resource
-    def _get_orchestrator():
+    def _local_orchestrator():
         from model.load import load_model
         from agents import SPECIALIST_TOOLS
         from strands import Agent
@@ -760,19 +782,27 @@ with tab_chat:
 
     if "chat_history" not in st.session_state:
         st.session_state["chat_history"] = []
+    if "chat_session_id" not in st.session_state:
+        import uuid as _uuid
+        st.session_state["chat_session_id"] = str(_uuid.uuid4())
 
-    for role, text in st.session_state["chat_history"]:
+    for role, text, path in st.session_state["chat_history"]:
         with st.chat_message(role):
+            if path:
+                st.caption(f"via {path}")
             st.write(text)
 
     prompt = st.chat_input("e.g. What setup errors were found this campaign?")
     if prompt:
-        st.session_state["chat_history"].append(("user", prompt))
+        st.session_state["chat_history"].append(("user", prompt, None))
         with st.chat_message("user"):
             st.write(prompt)
-        agent = _get_orchestrator()
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
-                response = str(agent(prompt))
+                from agentcore_client import invoke_orchestrator
+                response, path_used = invoke_orchestrator(
+                    prompt, _local_orchestrator, session_id=st.session_state["chat_session_id"]
+                )
+            st.caption(f"via {path_used}")
             st.write(response)
-        st.session_state["chat_history"].append(("assistant", response))
+        st.session_state["chat_history"].append(("assistant", response, path_used))

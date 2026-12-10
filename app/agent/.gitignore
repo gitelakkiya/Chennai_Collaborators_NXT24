@@ -1,6 +1,9 @@
 # Environment variables
 .env
 
+# AgentCore CLI build cache (dependencies.zip etc — regenerated per deploy)
+.bedrock_agentcore/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -1,7 +1,12 @@
 import os
 import duckdb
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "data", "campaign.duckdb")
+# AgentCore Runtime deploys code to a read-only /var/task — DuckDB can't
+# write there. CAMPAIGN_DB_PATH (set to /tmp/campaign.duckdb at deploy time)
+# overrides the default local path, which stays writable for local dev.
+DB_PATH = os.environ.get(
+    "CAMPAIGN_DB_PATH", os.path.join(os.path.dirname(__file__), "data", "campaign.duckdb")
+)
 
 
 def get_conn():

@@ -17,9 +17,18 @@ from datetime import date
 
 import pandas as pd
 
-PROVIDED_DIR = os.path.join(
-    os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "provided"
-)
+def _resolve_provided_dir() -> str:
+    """AgentCore Runtime only deploys app/agent (the directory agentcore.json
+    points at) — the sibling agentcore/data/provided/ used for local dev
+    isn't packaged. A copy is bundled at app/agent/data/provided/ for
+    deployment; prefer it when present, else fall back to the local-dev path."""
+    bundled = os.path.join(os.path.dirname(__file__), "..", "data", "provided")
+    if os.path.isdir(bundled):
+        return bundled
+    return os.path.join(os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "provided")
+
+
+PROVIDED_DIR = _resolve_provided_dir()
 
 MEDIA_PLAN_FILE = "Media brief SE_ClientA_Winter_OLV_2026_48_51_Test.xlsx"
 SDF_EXPORT_FILE = "Exported Output File - SDF 2026-12-09 21_22_18.xlsx"

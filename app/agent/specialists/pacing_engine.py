@@ -22,9 +22,8 @@ from datetime import date
 
 import pandas as pd
 
-PROVIDED_DIR = os.path.join(
-    os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "provided"
-)
+from specialists.provided_data import PROVIDED_DIR  # noqa: F401 — resolves bundled vs local-dev path
+
 PACING_DOC_FILE = "Pacing Sheet_Test.xlsx"
 
 PACING_FORMULA = (
