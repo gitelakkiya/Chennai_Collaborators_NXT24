@@ -246,7 +246,7 @@ Two UI-only follow-ups (no logic changes): NXT24 brand colors for the nav tabs/p
 | `51621c0` | N11 benchmark Phase 7: recommendation -> queue -> decision -> audit test |
 | `e29105f` | Update PROGRESS.md with the N11 benchmark checklist for Pacing & Monitoring |
 | `40b29b5` | Fix Pacing & Monitoring chart crash (add_vline + Timestamp) and add AppTest smoke tests |
-| _(this commit)_ | Step 17: UI/UX polish — Home tab, global KPI strip, status chips, Approval Queue cards, Guided Demo, downloads, Copilot quick prompts |
+| `ebc8a39` | Step 17: UI/UX polish — Home tab, global KPI strip, status chips, Approval Queue cards, Guided Demo, downloads, Copilot quick prompts |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
