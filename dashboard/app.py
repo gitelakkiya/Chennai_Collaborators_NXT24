@@ -934,10 +934,30 @@ with _tab_map[TAB_MONITOR]:
         result = st.session_state["pacing_agent_result"]
         rows = result["rows"]
 
+        incidents = result.get("incidents", [])
+        monitoring_recs = result.get("monitoring_recommendations", [])
+        high = sum(1 for i in incidents if i["severity"] == "High")
+        medium = sum(1 for i in incidents if i["severity"] == "Medium")
+        low = sum(1 for i in incidents if i["severity"] == "Low")
+        money_at_risk_total = sum(i.get("money_at_risk") or 0 for i in incidents)
+        _mon_proposals_preview = real_governance.build_monitoring_agent_proposals("pacing-agent", monitoring_recs)
+        _mon_queue_now = {q["queue_id"]: q for q in real_governance.list_queue(run_id="pacing-agent")}
+        awaiting_approval = sum(
+            1 for p in _mon_proposals_preview
+            if _mon_queue_now.get(p["queue_id"], {}).get("status", real_governance.STATUS_PENDING)
+               == real_governance.STATUS_PENDING
+        )
+
         st.divider()
         st.subheader(f"📊 Pacing — as of {result['as_of']}")
         if result.get("joined_on"):
             st.caption(f"Joined on: {result['joined_on']}")
+
+        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+        kpi1.metric("Campaigns monitored", len(rows))
+        kpi2.metric("Incidents (High/Med/Low)", f"{high}/{medium}/{low}")
+        kpi3.metric("Money at risk", f"{money_at_risk_total:,.2f}")
+        kpi4.metric("Awaiting approval", awaiting_approval)
 
         if result["skipped"]:
             st.warning(f"{len(result['skipped'])} row(s) skipped — missing a required field:")
@@ -1019,6 +1039,89 @@ with _tab_map[TAB_MONITOR]:
                 st.success("No spend anomalies detected.")
             else:
                 st.dataframe(pd.DataFrame(result["anomalies"]), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader(f"🚨 Monitoring & Action Feed — {len(incidents)} incident(s)")
+            st.caption(
+                "Rolling 7-day baseline (median + MAD robust z-score) detects spend spikes/drops, "
+                "tracking failures, and CTR/CPA anomalies; underdelivery/overspend-risk incidents come "
+                "straight from the pacing table above. Sorted by severity, then money at risk."
+            )
+            _chip_color = {"High": STATUS_CRITICAL, "Medium": STATUS_WARNING, "Low": STATUS_GOOD}
+            if not incidents:
+                st.success("No monitoring incidents detected.")
+            else:
+                _recs_by_key = {
+                    (r["account"], r.get("platform"), r["anomaly_type"]): r for r in monitoring_recs
+                }
+                for inc, proposal in zip(incidents, _mon_proposals_preview):
+                    rec = _recs_by_key.get((inc["account"], inc.get("platform"), inc["anomaly_type"]))
+                    q_status = _mon_queue_now.get(proposal["queue_id"], {}).get("status", "Not submitted")
+                    with st.container(border=True):
+                        chip = _chip_color.get(inc["severity"], "#999999")
+                        st.markdown(
+                            f"<span style='background:{chip};color:#0B1F33;padding:2px 8px;border-radius:10px;"
+                            f"font-weight:600'>{inc['severity']}</span> "
+                            f"<span style='background:#444;color:white;padding:2px 8px;border-radius:10px'>"
+                            f"{inc['anomaly_type'].replace('_', ' ').title()}</span> &nbsp; "
+                            f"**{inc['account']} / {inc.get('platform') or '-'}** &nbsp; "
+                            f"<span style='color:#888'>{inc['first_date']} → {inc['last_date']} "
+                            f"({inc['days_affected']} day(s))</span> &nbsp; "
+                            f"*status: {q_status}*",
+                            unsafe_allow_html=True,
+                        )
+                        st.markdown(f"Expected (baseline/target): `{inc.get('baseline_median')}` — "
+                                    f"Actual (peak): `{inc.get('peak_value')}` — "
+                                    f"Money at risk: `{inc.get('money_at_risk')}`")
+                        with st.expander("Evidence"):
+                            st.dataframe(pd.DataFrame(inc["evidence"]), use_container_width=True, hide_index=True)
+                        if rec:
+                            st.markdown(f"**Cause:** {rec['cause']}")
+                            st.markdown(f"**Recommendation:** {rec['proposed_change']}")
+                if st.button("Submit monitoring recommendations to Approval Queue"):
+                    mon_queue_result = _run_safely(
+                        real_governance.submit_monitoring_agent_proposals, "pacing-agent", monitoring_recs,
+                        friendly="Could not submit monitoring recommendations to the approval queue.",
+                    )
+                    if mon_queue_result is not None:
+                        st.success(f"✅ {mon_queue_result['newly_queued']} newly queued, "
+                                   f"{mon_queue_result['already_queued']} already queued (Source: Monitoring).")
+
+            st.divider()
+            st.subheader("📉 Per-campaign charts")
+            _campaign_options = [(r["account"], r.get("platform")) for r in rows]
+            if _campaign_options:
+                _pick = st.selectbox(
+                    "Campaign", _campaign_options,
+                    format_func=lambda c: f"{c[0]} / {c[1] or '-'}", key="pacing_chart_campaign")
+                _row = next(r for r in rows if (r["account"], r.get("platform")) == _pick)
+                _daily = agency_pacing.normalize_spend(spend_canonical) if spend_canonical is not None else None
+                _campaign_daily = (agency_pacing._spend_for(_daily, _pick[0], _pick[1])
+                                    if _daily is not None and not _daily.empty else None)
+                if _campaign_daily is None or _campaign_daily.empty:
+                    st.info("No daily performance data for this campaign to chart.")
+                else:
+                    _metrics = monitoring_agent.compute_daily_metrics(_campaign_daily).sort_values("day")
+                    _metrics["cumulative_spend"] = _metrics["cost"].cumsum()
+                    _incident_dates = {ev["date"] for i in incidents
+                                        if i["account"] == _pick[0] and i.get("platform") == _pick[1]
+                                        for ev in i["evidence"]}
+                    _cum_fig = px.line(_metrics, x="day", y="cumulative_spend", title="Cumulative spend vs budget")
+                    _cum_fig.add_hline(y=_row["total_budget"], line_dash="dash",
+                                        annotation_text="Total budget", line_color=COLOR_BUDGET)
+                    _cum_fig.add_vline(x=pd.Timestamp(result["as_of"]), line_dash="dot",
+                                        annotation_text="Today", line_color=COLOR_TRACKING)
+                    st.plotly_chart(_cum_fig, use_container_width=True)
+
+                    for metric_col, label in (("cost", "Daily cost"), ("ctr", "CTR"), ("cpa", "CPA")):
+                        if metric_col not in _metrics.columns or _metrics[metric_col].isna().all():
+                            continue
+                        mini = px.line(_metrics, x="day", y=metric_col, title=label)
+                        flagged = _metrics[_metrics["day"].isin(_incident_dates)]
+                        if not flagged.empty:
+                            mini.add_scatter(x=flagged["day"], y=flagged[metric_col], mode="markers",
+                                              marker=dict(color=STATUS_CRITICAL, size=10), name="Incident day")
+                        st.plotly_chart(mini, use_container_width=True)
 
 # =============================================================================
 # 5. Approval Queue
