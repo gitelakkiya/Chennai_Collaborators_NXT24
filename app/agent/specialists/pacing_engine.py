@@ -130,8 +130,13 @@ def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None 
     return rows
 
 
-def run_pacing_check(run_id: str = "provided-files") -> dict:
-    """Entry point: reuse Phase 1's saved matches, compute live pacing, persist."""
+def run_pacing_check(run_id: str = "provided-files", io_df: pd.DataFrame | None = None) -> dict:
+    """Entry point: reuse Phase 1's saved matches, compute live pacing, persist.
+
+    io_df lets a caller outside the bundled-provided-files path (the generic
+    pipeline, once it's confirmed an uploaded DSP export) pace against that
+    uploaded export's own flight/budget data instead of silently re-reading
+    provided_data's hardcoded bundled file."""
     from db import get_conn, init_schema
     from specialists import provided_data
 
@@ -142,8 +147,9 @@ def run_pacing_check(run_id: str = "provided-files") -> dict:
     ).fetchdf().to_dict("records")
     conn.close()
 
-    dsp = provided_data.load_dsp_export()
-    rows = compute_pacing(matches, dsp["io"])
+    if io_df is None:
+        io_df = provided_data.load_dsp_export()["io"]
+    rows = compute_pacing(matches, io_df)
 
     conn = get_conn()
     conn.execute("DELETE FROM pacing_results WHERE run_id = ?", [run_id])

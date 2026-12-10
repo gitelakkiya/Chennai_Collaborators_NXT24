@@ -443,6 +443,7 @@ with _tab_map[TAB_UPLOAD]:
 
     mp_ready = mp_is_provided or bool(mp_mapping)
     dsp_ready = dsp_is_sdf or bool(dsp_mapping)
+    mp_soft_provided = dsp_is_sdf and not mp_is_provided and generic_pipeline.mp_core_fields_high_confidence(mp_mapping)
     if mp_ing and dsp_ing and mp_ready and dsp_ready:
         mp_missing_required = [] if mp_is_provided else [
             m["canonical_field"] for m in mp_mapping if m["required"] and not m["matched_column"]]
@@ -456,6 +457,11 @@ with _tab_map[TAB_UPLOAD]:
                 st.info("Both files matched the real client's exact layout — this run will use the same "
                         "48-rule checklist, pacing, and monitoring as \"Run full review\", not the smaller "
                         "generic check set.")
+            elif mp_soft_provided:
+                st.info("The DSP export is the real client's DV360 SDF layout, and the media plan's core "
+                        "fields (name/budget/dates) mapped with high confidence — this run will use the same "
+                        "48-rule checklist as \"Run full review\" (2 rules that need media-plan fields the "
+                        "generic schema doesn't carry will show as \"Can't check\").")
             confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
                                           key="generic_confirmed_by", value="workshop user")
             if st.button("Confirm mapping and run pipeline", disabled=not confirmed_by.strip()):
@@ -474,6 +480,21 @@ with _tab_map[TAB_UPLOAD]:
                         )
                         result = generic_pipeline.run_provided_pair_pipeline(
                             run_id, st.session_state["generic_mp_bytes"], st.session_state["generic_dsp_bytes"])
+                        return run_id, result
+
+                    if mp_soft_provided:
+                        from specialists import real_governance
+                        generic_pipeline.confirm_mapping(run_id, "media_plan", mp_ing["columns"], mp_mapping, confirmed_by)
+                        real_governance.log_mapping_confirmation(
+                            confirmed_by, run_id, "dsp_export", dsp_ing["columns"],
+                            "DSP export auto-detected as a DV360 SDF export; media plan columns were "
+                            "remapped (not an exact template match) but core fields matched at high "
+                            "confidence — ran the same 48-rule checklist as Run full review.",
+                        )
+                        mp_mapped_df = column_mapping.apply_mapping(mp_ing["dataframe"], mp_mapping)
+                        mp_df_internal = generic_pipeline.canonical_mp_df_to_internal(mp_mapped_df, run_id)
+                        result = generic_pipeline.run_provided_pair_pipeline_with_mp_df(
+                            run_id, mp_df_internal, st.session_state["generic_dsp_bytes"])
                         return run_id, result
 
                     if mp_is_provided:

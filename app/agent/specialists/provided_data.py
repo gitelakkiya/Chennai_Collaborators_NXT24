@@ -17,6 +17,8 @@ from datetime import date
 
 import pandas as pd
 
+from specialists import normalization
+
 def _resolve_provided_dir() -> str:
     """AgentCore Runtime only deploys app/agent (the directory agentcore.json
     points at) — the sibling agentcore/data/provided/ used for local dev
@@ -120,7 +122,12 @@ def _finish_media_plan(raw: pd.DataFrame) -> pd.DataFrame:
         "purchase_type": body["Type of purchase"].astype(str).str.strip(),
         "frequency_raw": body["Frequency/week"],
         "net_cpm": pd.to_numeric(body["Net CPM"], errors="coerce"),
-        "planned_budget": pd.to_numeric(body["Total budget"], errors="coerce").fillna(0.0),
+        # normalization.parse_currency handles both a plain number (the
+        # common case, fast) and a currency-symbol/thousands-separator
+        # string (e.g. "$100,000.00", "100.000,00 €") — a budget cell
+        # formatted that way must not silently become 0 and look
+        # "not purchased".
+        "planned_budget": body["Total budget"].apply(lambda v: normalization.parse_currency(v)["amount"] or 0.0),
     })
     return out.reset_index(drop=True)
 
@@ -469,6 +476,13 @@ def match_media_plan_to_dsp(mp_df: pd.DataFrame, io_df: pd.DataFrame) -> pd.Data
 # ---- QA rule evaluation ------------------------------------------------------
 
 def _frequency_is_placeholder(raw) -> bool:
+    """True for the real media brief's unfilled 'write in frequency'
+    placeholder text, AND for a missing/None value (a renamed-column
+    media plan routed through the generic mapper has no frequency field
+    at all — that's a data gap, same as an unfilled placeholder, never a
+    real failure to evaluate against)."""
+    if raw is None:
+        return True
     return isinstance(raw, str) and "write in frequency" in raw.lower()
 
 
@@ -842,6 +856,28 @@ def run_provided_pre_launch_qa(mp_df: pd.DataFrame | None = None, dsp: dict | No
             f["io_id"] = match["io_id"]
             f["match_confidence"] = match["confidence"]
         all_findings.extend(findings)
+
+    # The 48-rule checklist is entirely media-plan-centric (every rule
+    # starts from a purchased MP line and asks what the DSP side looks
+    # like) — it has no way to notice a DSP insertion order that exists
+    # but was never matched to any purchased line at all (e.g. the line
+    # was later removed from the media plan, or never belonged there).
+    # That's a governance gap on its own, reported as a first-class
+    # finding rather than silently omitted.
+    matched_io_ids = {m["io_id"] for m in match_df.to_dict("records") if m["io_id"]}
+    for _, io_row_full in io_df.iterrows():
+        if io_row_full["Io Id"] not in matched_io_ids:
+            all_findings.append({
+                "rule_id": 0, "level": "IO",
+                "description": "DSP IO not in media plan",
+                "status": "fail", "expected": "A purchased media plan line", "actual": io_row_full["Name"],
+                "evidence": f"SDF-InsertionOrders row for Io Id {io_row_full['Io Id']} — "
+                             "no media plan line matched to it",
+                "source": "Agreed rule", "severity": "High",
+                "fix": "Confirm this insertion order's purchase in the media plan, or pause/remove it if it shouldn't be live.",
+                "unlocked_by": None, "mp_row_id": f"orphan-io-{io_row_full['Io Id']}",
+                "io_id": io_row_full["Io Id"], "match_confidence": None,
+            })
 
     return {
         "status": "ok",

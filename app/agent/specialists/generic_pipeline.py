@@ -70,6 +70,39 @@ def run_demo_second_plan() -> dict:
     return result
 
 
+def mp_core_fields_high_confidence(mapping: list[dict] | None) -> bool:
+    """True if line_name/budget/start_date/end_date all matched a source
+    column at exact/high confidence — i.e. the media plan's columns were
+    renamed/remapped but are otherwise still recognizable as the real
+    template (used together with dsp_is_sdf to decide whether to run the
+    real 48-rule engine instead of the generic 6-check fallback)."""
+    if not mapping:
+        return False
+    by_field = {m["canonical_field"]: m for m in mapping}
+    return all(
+        f in by_field and by_field[f]["matched_column"] and by_field[f]["confidence"] >= 0.9
+        for f in ("line_name", "budget", "start_date", "end_date")
+    )
+
+
+def canonical_mp_df_to_internal(mp_mapped_df: pd.DataFrame, run_id: str) -> pd.DataFrame:
+    """Translate a generically-mapped media plan (public canonical schema:
+    line_name, budget, start_date, end_date, format, ...) into the exact
+    internal schema provided_data's 48-rule engine expects (mp_row_id,
+    media, format, start_date, end_date, planned_budget, ...) — used when
+    the DSP side is confirmed as the real client's DV360 SDF export but
+    the media plan's columns were renamed/remapped rather than matching
+    the exact real-client template byte-for-byte. purchase_type/
+    frequency_raw have no generic-schema equivalent, so the 2 checklist
+    rules that depend on them (19, 20) honestly report "Can't check"
+    instead of guessing — every other rule is unaffected, since it only
+    needs the fields the generic schema does carry."""
+    internal_df, _warnings = _build_canonical_mp(mp_mapped_df, run_id)
+    internal_df["purchase_type"] = None
+    internal_df["frequency_raw"] = None
+    return internal_df
+
+
 def run_provided_pair_pipeline(run_id: str, mp_bytes: bytes, dsp_bytes: bytes) -> dict:
     """Entry point when BOTH the uploaded media plan and DSP export are
     auto-detected as the real client's exact file layout (see
@@ -79,16 +112,26 @@ def run_provided_pair_pipeline(run_id: str, mp_bytes: bytes, dsp_bytes: bytes) -
     uploading these two files through Upload & Mapping gives identical
     results to clicking "Run full review" on the bundled copies, instead of
     a different (and much smaller) generic check set."""
+    from specialists import provided_data
+
+    mp_df = provided_data.load_media_plan_from_bytes(mp_bytes)
+    return run_provided_pair_pipeline_with_mp_df(run_id, mp_df, dsp_bytes)
+
+
+def run_provided_pair_pipeline_with_mp_df(run_id: str, mp_df: pd.DataFrame, dsp_bytes: bytes) -> dict:
+    """Same as run_provided_pair_pipeline, but for a caller that already
+    has the internal-schema mp_df (e.g. canonical_mp_df_to_internal's
+    output for a renamed-but-recognizable media plan, matched against a
+    confirmed real DV360 SDF export)."""
     from db import get_conn, init_schema
     from specialists import pacing_engine, provided_data, real_governance, synthetic_monitoring
 
     init_schema()
-    mp_df = provided_data.load_media_plan_from_bytes(mp_bytes)
     dsp = provided_data.load_dsp_export_from_bytes(dsp_bytes)
 
     qa_result = provided_data.ingest_provided_files(run_id=run_id, mp_df=mp_df, dsp=dsp)
-    pacing_result = pacing_engine.run_pacing_check(run_id=run_id)
-    monitoring_result = synthetic_monitoring.run_monitoring(run_id=run_id)
+    pacing_result = pacing_engine.run_pacing_check(run_id=run_id, io_df=dsp["io"])
+    monitoring_result = synthetic_monitoring.run_monitoring(run_id=run_id, io_df=dsp["io"], mp_df=mp_df)
     queue_result = real_governance.submit_all_proposals(actor=f"generic pipeline ({run_id})", run_id=run_id)
     set_run_status(run_id, "complete")
 
