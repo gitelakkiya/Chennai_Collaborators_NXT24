@@ -192,7 +192,7 @@ Two UI-only follow-ups (no logic changes): NXT24 brand colors for the nav tabs/p
 | `8a76141` | UI: NXT24 brand colors for nav tabs and primary buttons (no logic changes) |
 | `93a77cc` | UI: consolidate Upload & Mapping into one 4-file upload section + one "Run QA & monitoring" button (no rule-evaluation changes) |
 | `e34d5ce` | Step 14: rebuild Pacing & Monitoring as an autonomous agency pacing agent, independent of QA, with a real daily-spend formula and anomaly detection |
-| `(pending)` | Step 15: pacing agent works with partial data — required-vs-optional fields, "-" instead of 0 for missing spend, manual campaign entry, audit logging |
+| `6ad8878` | Step 15: pacing agent works with partial data — required-vs-optional fields, "-" instead of 0 for missing spend, manual campaign entry, audit logging |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
