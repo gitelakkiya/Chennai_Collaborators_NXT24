@@ -103,7 +103,40 @@ def load_media_plan() -> pd.DataFrame:
         return load_media_plan_from_bytes(f.read())
 
 
+def _parse_media_plan_header_metadata(raw: pd.DataFrame) -> dict:
+    """Read the free-text header block above the 'Plan' sheet's real table
+    (Excel rows 1-11) that several checklist rules need as an expected
+    value: campaign name, client, and the YouTube-specific settings the
+    client's trafficker fills in by hand. Cell positions are fixed in
+    this template (confirmed against the real file): Campaign Name=E2,
+    Client=E5, 3rd party validation=H6, Audience Report=H7, Youtube
+    Brand Safety=H8, Youtube Targeting=N6. Client (E5) is a formula
+    referencing an external workbook link that's only resolvable inside
+    the client's own Excel session — its cached value in this file reads
+    as 0, so it's treated as not set rather than trusted."""
+    def cell(row_1based: int, col_1based: int):
+        try:
+            v = raw.iat[row_1based - 1, col_1based - 1]
+        except IndexError:
+            return None
+        return None if pd.isna(v) else v
+
+    client = cell(5, 5)
+    if client in (0, "0"):
+        client = None  # broken external-workbook-link formula, cached as 0
+    return {
+        "campaign_name": cell(2, 5),
+        "client": client,
+        "third_party_validation": cell(6, 8),
+        "audience_report": cell(7, 8),
+        "youtube_brand_safety": cell(8, 8),
+        "youtube_targeting": cell(6, 14),
+    }
+
+
 def _finish_media_plan(raw: pd.DataFrame) -> pd.DataFrame:
+    header_metadata = _parse_media_plan_header_metadata(raw)
+
     header_row = raw.iloc[11]
     cols = [str(c).strip() if pd.notna(c) else f"col_{i}" for i, c in enumerate(header_row)]
     body = raw.iloc[12:].copy()
@@ -129,7 +162,17 @@ def _finish_media_plan(raw: pd.DataFrame) -> pd.DataFrame:
         # "not purchased".
         "planned_budget": body["Total budget"].apply(lambda v: normalization.parse_currency(v)["amount"] or 0.0),
     })
-    return out.reset_index(drop=True)
+    out = out.reset_index(drop=True)
+    # .attrs is pandas' sanctioned side-channel for exactly this: metadata
+    # that belongs to the whole plan, not any one row, and that would
+    # otherwise have no column to live in. It rides along unchanged as
+    # long as this same DataFrame object flows through (which it does,
+    # all the way to evaluate_checklist_for_match) — a renamed-column
+    # media plan routed through the generic mapper has no header block at
+    # all, so it simply arrives as {}, and every header-dependent rule
+    # below degrades to its honest "Can't check" instead of guessing.
+    out.attrs["header_metadata"] = header_metadata
+    return out
 
 
 def media_plan_bytes_to_canonical_df(file_bytes: bytes) -> pd.DataFrame:
@@ -495,6 +538,47 @@ def _presence(value) -> bool:
     return s not in ("", "nan", "None")
 
 
+def _truthy_flag(value) -> bool:
+    """DV360 SDF boolean columns (Frequency Enabled, etc.) are the literal
+    strings 'True'/'False', not real booleans — bool('False') is True in
+    Python, so a naive truthiness check always passes. This parses the
+    actual flag."""
+    return str(value).strip().lower() == "true"
+
+
+def _is_trueview(li_row) -> bool:
+    return li_row is not None and str(li_row.get("Type", "")).strip().lower() == "trueview"
+
+
+def _advertiser_token(campaign_name) -> str | None:
+    """The real naming convention is '<Market>_<Advertiser>_...' (e.g.
+    'SE_ClientA_Sports_Winter_...', 'SE_ClientA_Xcat_OLV_RTB_...' on the
+    IO side) — the 2nd underscore-separated token is the advertiser,
+    whatever the client's actual name is."""
+    if not _presence(campaign_name):
+        return None
+    parts = str(campaign_name).split("_")
+    return parts[1] if len(parts) > 1 and parts[1] else None
+
+
+# DV360 Geography Targeting - Include values are Google Ads geo-target
+# criteria IDs. Only the ones this client's files actually use are
+# resolved — anything else surfaces as "Unknown geo target id N" rather
+# than guessing.
+_GEO_TARGET_NAMES = {"2752": "Sweden"}
+
+# Market inferred from the first token of the real naming convention
+# ('SE_...' -> Sweden), for comparison against a decoded geo-target id.
+_MARKET_PREFIXES = {"SE": "Sweden", "NO": "Norway", "DK": "Denmark", "FI": "Finland"}
+
+
+def _market_from_name_prefix(name) -> str | None:
+    if not _presence(name):
+        return None
+    prefix = str(name).split("_")[0].strip().upper()
+    return _MARKET_PREFIXES.get(prefix)
+
+
 # Severity assigned to a rule if it fails. Rules not listed default to "medium".
 _SEVERITY_HINTS = {
     10: "high", 11: "high", 15: "high", 16: "high",  # budget / budget type / flight dates
@@ -591,11 +675,18 @@ def _finding(rule: dict, status: str, expected, actual, evidence: str,
 
 def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
                                   li_row: pd.Series | None, ag_rows: pd.DataFrame,
-                                  ads_rows: pd.DataFrame) -> list[dict]:
+                                  ads_rows: pd.DataFrame, header_metadata: dict | None = None) -> list[dict]:
     """Evaluate all 48 checklist rules for one matched (media plan line, DSP
     insertion order) pair. Unmapped rules return 'cant_check' with the
     specific data gap, never a guess.
-    """
+
+    header_metadata: the media brief's free-text header block (campaign
+    name, client, Youtube Brand Safety, ...) — see
+    _parse_media_plan_header_metadata. Empty ({}) for a media plan that
+    didn't go through the dedicated real-template parser (e.g. a
+    renamed-column upload routed through the generic mapper), in which
+    case every rule below that needs it degrades to "Can't check"."""
+    header_metadata = header_metadata or {}
     findings = []
     evidence_io = f"SDF-InsertionOrders row for Io Id {io_row['Io Id']}" if io_row is not None else "no matched IO"
     evidence_mp = f"Media brief, {mp_row['mp_row_id']}"
@@ -610,8 +701,14 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
 
         # Advertiser
         if rid == 1:
-            findings.append(_finding(rule, "cant_check", None, io_row["Name"],
-                             "Neither file has a structured advertiser field (only embedded in free-text naming)"))
+            advertiser_token = _advertiser_token(header_metadata.get("campaign_name"))
+            if advertiser_token:
+                ok = advertiser_token.lower() in str(io_row["Name"]).lower()
+                findings.append(_finding(rule, "pass" if ok else "fail", advertiser_token, io_row["Name"],
+                                 f"Media brief campaign name {header_metadata.get('campaign_name')!r} vs {evidence_io} Name"))
+            else:
+                findings.append(_finding(rule, "cant_check", None, io_row["Name"],
+                                 "Neither file has a structured advertiser field (only embedded in free-text naming)"))
         # Campaign level — this SDF export has no Campaign-level sheet/columns
         elif 2 <= rid <= 8:
             findings.append(_finding(rule, "cant_check", None, None,
@@ -637,8 +734,14 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
             findings.append(_finding(rule, "pass" if ok else "fail", "Kpi Type and Kpi Value both set",
                              f"Kpi Type={io_row.get('Kpi Type')}, Kpi Value={io_row.get('Kpi Value')}", evidence_io))
         elif rid == 14:
-            findings.append(_finding(rule, "cant_check", None, io_row.get("Pacing"),
-                             "Media plan has no pacing-style column (Even/Ahead) to compare against"))
+            pacing_style, pacing_rate = io_row.get("Pacing"), io_row.get("Pacing Rate")
+            actual = f"{pacing_style}/{pacing_rate}" if _presence(pacing_style) and _presence(pacing_rate) else pacing_style
+            if _presence(pacing_style):
+                findings.append(_finding(rule, "pass", "Set (no media-plan pacing value to compare)", actual, evidence_io))
+            else:
+                findings.append(_finding(rule, "cant_check", None, actual,
+                                 "Media plan has no pacing-style column (Even/Ahead) to compare against, "
+                                 "and the IO itself has no Pacing value set"))
         elif rid == 15:
             ok = mp_row["start_date"] == io_row["flight_start"]
             findings.append(_finding(rule, "pass" if ok else "fail", mp_row["start_date"], io_row["flight_start"], evidence_io))
@@ -652,12 +755,17 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
             findings.append(_finding(rule, "cant_check", None, io_row.get("Demographic Targeting Age"),
                              "Media brief does not specify age/gender targeting for this line"))
         elif rid == 19:
+            freq_enabled = _truthy_flag(io_row.get("Frequency Enabled"))
             if _frequency_is_placeholder(mp_row.get("frequency_raw")):
-                findings.append(_finding(rule, "cant_check", None, io_row.get("Frequency Enabled"),
-                                 "Media brief's Frequency/week cell is the unfilled placeholder text 'write in frequency'"))
+                if freq_enabled:
+                    actual = f"{io_row.get('Frequency Exposures')}/{io_row.get('Frequency Period')}"
+                    findings.append(_finding(rule, "pass", "Set (no media-plan value to compare)", actual, evidence_io))
+                else:
+                    findings.append(_finding(rule, "cant_check", None, io_row.get("Frequency Enabled"),
+                                     "Media brief's Frequency/week cell is the unfilled placeholder text "
+                                     "'write in frequency', and the IO has no frequency cap set either"))
             else:
-                ok = bool(io_row.get("Frequency Enabled"))
-                findings.append(_finding(rule, "pass" if ok else "fail", mp_row.get("frequency_raw"),
+                findings.append(_finding(rule, "pass" if freq_enabled else "fail", mp_row.get("frequency_raw"),
                                  io_row.get("Frequency Enabled"), evidence_io))
         elif rid == 20:
             expected = mp_row.get("purchase_type")
@@ -675,13 +783,30 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
                 findings.append(_finding(rule, "pass" if ok else "fail", "Active", li_row["Status"],
                                  f"SDF-LineItems row for Line Item Id {li_row['Line Item Id']}"))
             elif rid == 22:
-                ok = _presence(li_row.get("Inventory Source Targeting - Include")) or _presence(li_row.get("Inventory Source Targeting - Authorized Seller Options"))
-                findings.append(_finding(rule, "pass" if ok else "fail", "set",
-                                 li_row.get("Inventory Source Targeting - Include"), f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+                if _is_trueview(li_row):
+                    tv_source = li_row.get("TrueView Inventory Source Targeting")
+                    ok = _presence(tv_source)
+                    findings.append(_finding(rule, "pass" if ok else "fail", "set", tv_source,
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']} (TrueView) "
+                                     "TrueView Inventory Source Targeting"))
+                else:
+                    ok = _presence(li_row.get("Inventory Source Targeting - Include")) or _presence(li_row.get("Inventory Source Targeting - Authorized Seller Options"))
+                    findings.append(_finding(rule, "pass" if ok else "fail", "set",
+                                     li_row.get("Inventory Source Targeting - Include"), f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
             elif rid == 27:
-                ok = _presence(li_row.get("Brand Safety Sensitivity Setting"))
-                findings.append(_finding(rule, "pass" if ok else "fail", "set", li_row.get("Brand Safety Sensitivity Setting"),
-                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+                if _is_trueview(li_row):
+                    exclusions = li_row.get("TrueView Category Exclusions Targeting")
+                    inventory_mode = li_row.get("Inventory Mode")
+                    expected = header_metadata.get("youtube_brand_safety") or "set"
+                    ok = _presence(exclusions)
+                    findings.append(_finding(rule, "pass" if ok else "fail", expected,
+                                     f"Inventory Mode: {inventory_mode}",
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']} (TrueView) "
+                                     f"TrueView Category Exclusions Targeting: {exclusions}"))
+                else:
+                    ok = _presence(li_row.get("Brand Safety Sensitivity Setting"))
+                    findings.append(_finding(rule, "pass" if ok else "fail", "set", li_row.get("Brand Safety Sensitivity Setting"),
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
             elif rid == 28:
                 ok = _presence(li_row.get("Audience Targeting - Include"))
                 findings.append(_finding(rule, "pass" if ok else "cant_check", None, li_row.get("Audience Targeting - Include"),
@@ -696,9 +821,21 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
                 findings.append(_finding(rule, "pass" if ok else "cant_check", "set",
                                  li_row.get("Inventory Source Targeting - Include"), f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
             elif rid == 38:
-                ok = _presence(li_row.get("Bid Strategy Type"))
-                findings.append(_finding(rule, "pass" if ok else "fail", "set", li_row.get("Bid Strategy Type"),
-                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+                if _is_trueview(li_row):
+                    bid_type = li_row.get("TrueView Bid Strategy Type")
+                    bid_cost = None
+                    if ag_rows is not None and not ag_rows.empty and "Bid Cost" in ag_rows:
+                        bid_costs = ag_rows["Bid Cost"].dropna().tolist()
+                        bid_cost = bid_costs[0] if bid_costs else None
+                    ok = _presence(bid_type)
+                    findings.append(_finding(rule, "pass" if ok else "fail", "set",
+                                     f"{bid_type} (ad group Bid Cost: {bid_cost})" if ok else bid_type,
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']} (TrueView) "
+                                     "TrueView Bid Strategy Type + SDF-AdGroups Bid Cost"))
+                else:
+                    ok = _presence(li_row.get("Bid Strategy Type"))
+                    findings.append(_finding(rule, "pass" if ok else "fail", "set", li_row.get("Bid Strategy Type"),
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
             elif rid == 40:
                 has_assignment = _presence(li_row.get("Creative Assignments"))
                 ad_count = len(ads_rows) if ads_rows is not None else 0
@@ -707,16 +844,41 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
                                  f"Creative Assignments={li_row.get('Creative Assignments')}, Ads sheet rows={ad_count}",
                                  f"SDF-LineItems Line Item Id {li_row['Line Item Id']} + SDF-AdGroupAds"))
         elif rid == 23:
-            findings.append(_finding(rule, "cant_check", None,
-                             li_row.get("Pacing") if li_row is not None else None,
-                             "Media plan has no pacing-style column (Even/Ahead) to compare against"))
+            if li_row is None:
+                findings.append(_finding(rule, "cant_check", None, None, "No matching LineItem row for this IO"))
+            else:
+                pacing_style, pacing_rate = li_row.get("Pacing"), li_row.get("Pacing Rate")
+                actual = f"{pacing_style}/{pacing_rate}" if _presence(pacing_style) and _presence(pacing_rate) else pacing_style
+                if _presence(pacing_style):
+                    findings.append(_finding(rule, "pass", "Set (no media-plan pacing value to compare)", actual,
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+                else:
+                    findings.append(_finding(rule, "cant_check", None, actual,
+                                     "Media plan has no pacing-style column (Even/Ahead) to compare against, "
+                                     "and this line item has no Pacing value set"))
         elif rid == 24:
             findings.append(_finding(rule, "cant_check", None, None,
                              "Line item Budget Amount is empty in this export — budget is set at IO level, not per line item"))
         elif rid == 25:
-            findings.append(_finding(rule, "cant_check", None,
-                             li_row.get("Geography Targeting - Include") if li_row is not None else None,
-                             "Media brief does not specify a target location for this line"))
+            if li_row is None:
+                findings.append(_finding(rule, "cant_check", None, None, "No matching LineItem row for this IO"))
+            else:
+                geo_raw = li_row.get("Geography Targeting - Include")
+                geo_ids = [g.strip() for g in str(geo_raw).split(";") if g.strip()] if _presence(geo_raw) else []
+                geo_names = [_GEO_TARGET_NAMES.get(g, f"Unknown geo target id {g}") for g in geo_ids]
+                expected_market = _market_from_name_prefix(io_row["Name"])
+                if not geo_names or not expected_market:
+                    findings.append(_finding(rule, "cant_check", expected_market, geo_names or None,
+                                     "Media brief does not specify a target location for this line"
+                                     if not expected_market else
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']} — "
+                                     "Geography Targeting - Include is empty"))
+                else:
+                    ok = expected_market in geo_names
+                    findings.append(_finding(rule, "pass" if ok else "fail", expected_market, geo_names,
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']} Geography "
+                                     f"Targeting - Include={geo_raw!r} decoded; expected market from "
+                                     f"{evidence_io} Name prefix"))
         elif rid == 26:
             findings.append(_finding(rule, "cant_check", None, None,
                              "Media brief does not specify age/gender/language/keyword/category targeting for this line"))
@@ -764,12 +926,19 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
             findings.append(_finding(rule, "cant_check", None, None,
                              "No 'Audience Recency Targeting' field exists in this SDF export"))
         elif rid == 43:
+            li_freq_enabled = _truthy_flag(li_row.get("Frequency Enabled")) if li_row is not None else False
             if _frequency_is_placeholder(mp_row.get("frequency_raw")):
-                findings.append(_finding(rule, "cant_check", None,
-                                 li_row.get("Frequency Enabled") if li_row is not None else None,
-                                 "Media brief's Frequency/week cell is the unfilled placeholder text 'write in frequency'"))
+                if li_row is not None and li_freq_enabled:
+                    actual = f"{li_row.get('Frequency Exposures')}/{li_row.get('Frequency Period')}"
+                    findings.append(_finding(rule, "pass", "Set (no media-plan value to compare)", actual,
+                                     f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+                else:
+                    findings.append(_finding(rule, "cant_check", None,
+                                     li_row.get("Frequency Enabled") if li_row is not None else None,
+                                     "Media brief's Frequency/week cell is the unfilled placeholder text "
+                                     "'write in frequency', and this line item has no frequency cap set either"))
             else:
-                ok = li_row is not None and bool(li_row.get("Frequency Enabled"))
+                ok = li_row is not None and li_freq_enabled
                 findings.append(_finding(rule, "pass" if ok else "fail", mp_row.get("frequency_raw"),
                                  li_row.get("Frequency Enabled") if li_row is not None else None,
                                  f"SDF-LineItems Line Item Id {li_row['Line Item Id']}" if li_row is not None else "no LineItem row"))
@@ -828,6 +997,7 @@ def run_provided_pre_launch_qa(mp_df: pd.DataFrame | None = None, dsp: dict | No
         mp_df = load_media_plan()
     if dsp is None:
         dsp = load_dsp_export()
+    header_metadata = mp_df.attrs.get("header_metadata", {})
     io_df, li_df, ag_df, ads_df = dsp["io"], dsp["li"], dsp["ag"], dsp["ads"]
     match_df = match_media_plan_to_dsp(mp_df, io_df)
 
@@ -850,7 +1020,7 @@ def run_provided_pre_launch_qa(mp_df: pd.DataFrame | None = None, dsp: dict | No
             ag_rows = ag_df[ag_df["Line Item Id"] == li_row["Line Item Id"]] if li_row is not None else pd.DataFrame()
             ads_rows = ads_df[ads_df["Ad Group Id"].isin(ag_rows["Ad Group Id"])] if not ag_rows.empty else pd.DataFrame()
 
-        findings = evaluate_checklist_for_match(mp_row, io_row, li_row, ag_rows, ads_rows)
+        findings = evaluate_checklist_for_match(mp_row, io_row, li_row, ag_rows, ads_rows, header_metadata)
         for f in findings:
             f["mp_row_id"] = match["mp_row_id"]
             f["io_id"] = match["io_id"]

@@ -212,7 +212,11 @@ def _findings_df(run_id):
 
 
 # ---- 1. Original files -----------------------------------------------------
-# EXPECTED: 3 purchased, 2 matched, AXM (MP-row64) unmatched, 7 fails.
+# EXPECTED: 3 purchased, 2 matched, AXM (MP-row64) unmatched, 1 fail (rule 48,
+# MP-row35's 'Bumper' format vs. its ad group's 'Responsive' Video Ad Format
+# — both matched line items are TrueView, and rules 22/27/38 now evaluate
+# the TrueView-specific columns, which are genuinely filled in; see
+# test_provided_data.py::test_qa_findings_counts_and_known_fails).
 
 def test_scenario_1_baseline(real_mp_bytes, real_dsp_bytes):
     run_id = generic_pipeline.new_run_id("scn1")
@@ -221,7 +225,7 @@ def test_scenario_1_baseline(real_mp_bytes, real_dsp_bytes):
     assert mp_ing["is_provided_media_plan"] and dsp_ing["is_dv360_sdf"]
     assert result["media_plan_lines"] == 40
     assert result["matched_lines"] == 2
-    assert result["qa_fails"] == 7
+    assert result["qa_fails"] == 1
 
     findings = _findings_df(run_id)
     unmatched = findings[(findings["mp_row_id"] == "MP-row64")]
@@ -291,7 +295,7 @@ def test_scenario_4_columns_renamed(real_mp_raw, real_dsp_bytes):
     assert generic_pipeline.mp_core_fields_high_confidence(mp_ing["mapping"])  # auto-mapped at high confidence
     assert result["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE
     assert result["matched_lines"] == 2
-    assert result["qa_fails"] == 7  # rules 19/20 (purchase_type/frequency) drop to cant_check, not among the 7 fails
+    assert result["qa_fails"] == 1  # same as #1 — rules 22/27/38 read IO/LineItem data, not header metadata
 
 
 # ---- 5. Dates in DD/MM format -----------------------------------------------
@@ -310,7 +314,7 @@ def test_scenario_5_dd_mm_dates(real_mp_raw, real_dsp_bytes):
     mp_ing, dsp_ing, result = _route_and_run(run_id, mp_bytes, "mp.xlsx", real_dsp_bytes, "sdf.xlsx")
 
     assert result["matched_lines"] == 2
-    assert result["qa_fails"] == 7
+    assert result["qa_fails"] == 1
     assert result["qa_findings"] == 144
 
 
@@ -362,7 +366,7 @@ def test_scenario_7_extra_plan_line_no_io(real_mp_raw, real_dsp_bytes):
 
 
 # ---- 8. A DSP IO status set to Paused ---------------------------------------
-# EXPECTED: rule 9 (IO Status) newly fails for that line; fails go 7 -> 8.
+# EXPECTED: rule 9 (IO Status) newly fails for that line; fails go 1 -> 2.
 
 def test_scenario_8_io_status_paused(real_mp_bytes, real_dsp_bytes):
     dsp_bytes = _sdf_variant_bytes(real_dsp_bytes, io_overrides={(IO_BUMPER, "Status"): "Paused"})
@@ -370,28 +374,44 @@ def test_scenario_8_io_status_paused(real_mp_bytes, real_dsp_bytes):
     run_id = generic_pipeline.new_run_id("scn8")
     mp_ing, dsp_ing, result = _route_and_run(run_id, real_mp_bytes, "mp.xlsx", dsp_bytes, "sdf.xlsx")
 
-    assert result["qa_fails"] == 8
+    assert result["qa_fails"] == 2
     findings = _findings_df(run_id)
     status_rule = findings[(findings["mp_row_id"] == "MP-row35") & (findings["rule_id"] == 9)]
     assert (status_rule["status"] == "fail").all()
 
 
 # ---- 9. Brand safety filled in on one line ----------------------------------
-# EXPECTED: rule 27 passes for that line; total fails 7 -> 6.
+# EXPECTED: both matched line items are TrueView, so rule 27 now reads
+# "TrueView Category Exclusions Targeting" (non-empty) instead of the
+# generic "Brand Safety Sensitivity Setting" — the real file already has
+# exclusions set on both lines, hence 0 brand-safety fails at baseline.
+# Clearing MP-row38's exclusions introduces a new fail (1 -> 2); filling
+# them back in with the real value makes that fail disappear again (2 -> 1).
 
 def test_scenario_9_brand_safety_filled(real_mp_bytes, real_dsp_bytes):
-    dsp_bytes = _sdf_variant_bytes(real_dsp_bytes,
-                                    li_overrides={(IO_BUMPER, "Brand Safety Sensitivity Setting"): "Standard"})
+    exclusions_value = ("Embedded Videos; Families; Fighting Video Games; Live Streaming; Mature Games; "
+                         "Not Yet Determined Health Sources; Not Yet Determined News Sources; Politics; "
+                         "Recent News; Religion; Unpleasant Health Content; Unpleasant News;")
 
-    run_id = generic_pipeline.new_run_id("scn9")
-    mp_ing, dsp_ing, result = _route_and_run(run_id, real_mp_bytes, "mp.xlsx", dsp_bytes, "sdf.xlsx")
+    cleared_bytes = _sdf_variant_bytes(real_dsp_bytes,
+                                        li_overrides={(IO_NONSKIP, "TrueView Category Exclusions Targeting"): ""})
+    run_id_cleared = generic_pipeline.new_run_id("scn9-cleared")
+    mp_ing, dsp_ing, result_cleared = _route_and_run(
+        run_id_cleared, real_mp_bytes, "mp.xlsx", cleared_bytes, "sdf.xlsx")
+    assert result_cleared["qa_fails"] == 2
+    findings_cleared = _findings_df(run_id_cleared)
+    bs_rule_cleared = findings_cleared[(findings_cleared["mp_row_id"] == "MP-row38") & (findings_cleared["rule_id"] == 27)]
+    assert (bs_rule_cleared["status"] == "fail").all()
 
-    assert result["qa_fails"] == 6
-    findings = _findings_df(run_id)
-    bs_rule = findings[(findings["mp_row_id"] == "MP-row35") & (findings["rule_id"] == 27)]
-    assert (bs_rule["status"] == "pass").all()
-    bs_rule_other = findings[(findings["mp_row_id"] == "MP-row38") & (findings["rule_id"] == 27)]
-    assert (bs_rule_other["status"] == "fail").all()  # untouched line still fails
+    filled_bytes = _sdf_variant_bytes(cleared_bytes,
+                                       li_overrides={(IO_NONSKIP, "TrueView Category Exclusions Targeting"): exclusions_value})
+    run_id_filled = generic_pipeline.new_run_id("scn9-filled")
+    mp_ing, dsp_ing, result_filled = _route_and_run(
+        run_id_filled, real_mp_bytes, "mp.xlsx", filled_bytes, "sdf.xlsx")
+    assert result_filled["qa_fails"] == 1  # the fail disappears
+    findings_filled = _findings_df(run_id_filled)
+    bs_rule_filled = findings_filled[(findings_filled["mp_row_id"] == "MP-row38") & (findings_filled["rule_id"] == 27)]
+    assert (bs_rule_filled["status"] == "pass").all()
 
 
 # ---- 10. Currency symbols / thousand separators in budgets ------------------
@@ -409,7 +429,7 @@ def test_scenario_10_currency_symbols(real_mp_raw, real_dsp_bytes):
     mp_ing, dsp_ing, result = _route_and_run(run_id, mp_bytes, "mp.xlsx", real_dsp_bytes, "sdf.xlsx")
 
     assert result["matched_lines"] == 2
-    assert result["qa_fails"] == 7
+    assert result["qa_fails"] == 1
     assert result["qa_findings"] == 144
 
 

@@ -35,7 +35,7 @@ def test_resubmitting_after_ingestion_rerun_does_not_duplicate(fake_dynamo):
     provided_data.ingest_provided_files()
     second = real_governance.submit_all_proposals(actor="copilot")
 
-    assert first["newly_queued"] == 7  # the 7 known QA fails
+    assert first["newly_queued"] == 1  # the 1 known QA fail (rule 48, MP-row35)
     assert second["newly_queued"] == 0
     assert second["already_queued"] == first["total"]
     assert len(real_governance.list_queue()) == first["total"]

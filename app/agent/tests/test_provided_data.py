@@ -17,14 +17,20 @@ def test_media_plan_and_matches():
 
 
 def test_qa_findings_counts_and_known_fails():
+    """Both matched line items are TrueView (Type='TrueView' in the real
+    SDF export) — rules 22/27/38 (inventory source / brand safety / bid
+    strategy) must be evaluated against the TrueView-specific columns
+    (TrueView Inventory Source Targeting / TrueView Category Exclusions
+    Targeting + Inventory Mode / TrueView Bid Strategy Type), which are
+    genuinely filled in for both lines, not the generic LineItem columns
+    (which are blank for a TrueView line item by design, not a real gap).
+    Only rule 48 (MP-row35's 'Bumper' format vs. its ad group's
+    'Responsive' Video Ad Format) is a real mismatch."""
     r = provided_data.run_provided_pre_launch_qa()
-    assert r["findings_by_status"] == {"cant_check": 103, "pass": 34, "fail": 7}
+    assert r["findings_by_status"] == {"cant_check": 93, "pass": 50, "fail": 1}
 
     fails = {(f["rule_id"], f["mp_row_id"]) for f in r["findings"] if f["status"] == "fail"}
-    assert fails == {
-        (22, "MP-row35"), (27, "MP-row35"), (38, "MP-row35"), (48, "MP-row35"),
-        (22, "MP-row38"), (27, "MP-row38"), (38, "MP-row38"),
-    }
+    assert fails == {(48, "MP-row35")}
 
 
 def test_unmatched_line_reported_not_dropped():

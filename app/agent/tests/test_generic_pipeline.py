@@ -289,6 +289,6 @@ def test_uploaded_real_files_give_identical_results_to_run_full_review(provided_
     assert result["dsp_lines"] == 2
     assert result["matched_lines"] == 2  # MP-row35 + MP-row38; MP-row64 stays unmatched, same as Run full review
     assert result["qa_findings"] == 144  # 3 purchased lines x 48 agreed rules
-    assert result["qa_fails"] == 7
+    assert result["qa_fails"] == 1  # only rule 48 (MP-row35 format mismatch) — see test_provided_data.py
     assert result["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE
     assert result["rules_applied"] == 48
