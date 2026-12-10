@@ -6,7 +6,7 @@ tools directly.
 from strands import Agent, tool
 
 from model.load import load_model, load_explain_model
-from specialists import qa, monitoring, governance, evaluation, provided_data, pacing_engine, synthetic_monitoring, real_governance
+from specialists import qa, monitoring, governance, evaluation, provided_data, pacing_engine, synthetic_monitoring, real_governance, grounded_chat, evaluation_real
 from specialists.data_tools import generate_campaign_data, get_dashboard_snapshot
 
 
@@ -271,6 +271,53 @@ def run_full_review() -> dict:
     return real_governance.run_full_review()
 
 
+# ---- Grounded chat (Copilot Chat) -------------------------------------------
+# Grounded ONLY in QA findings, monitoring findings, the approval queue, and
+# the audit log — never general knowledge. Every answer cites the finding/
+# queue/audit id it came from, or says there's not enough evidence.
+
+@tool
+def chat_lookup(question: str) -> str:
+    """Answer a simple, direct lookup question about a QA finding, monitoring
+    finding, approval-queue item, or audit-log entry (e.g. 'what's the status
+    of queue item X', 'what did rule 27 fail on'). Grounded only in the
+    currently loaded findings/queue/audit log; cites the id behind the
+    answer, or says there's not enough evidence. Uses the cheap model (Haiku)
+    since this is retrieval, not reasoning."""
+    return grounded_chat.grounded_lookup(question)
+
+
+@tool
+def chat_reasoning(question: str) -> str:
+    """Answer a question that requires comparing, summarizing, or explaining
+    across multiple QA findings / monitoring findings / approval-queue items
+    / audit-log entries (e.g. 'why is this flagged senior approval',
+    'summarize all underdelivering lines'). Grounded only in the currently
+    loaded findings/queue/audit log; cites the id behind every claim, or says
+    there's not enough evidence. Uses the reasoning model (Sonnet)."""
+    return grounded_chat.grounded_reasoning(question)
+
+
+@tool
+def evaluate_anomalies_vs_answer_key() -> dict:
+    """Score real anomaly_detect findings against the SYNTHETIC planted
+    answer key: precision, recall, misses with reasons, false positives with
+    reasons. Labeled 'evaluated on synthetic labelled data' since the
+    underlying daily history is generated. Requires anomaly_detect to have
+    run first."""
+    return evaluation_real.evaluate_anomalies_against_answer_key()
+
+
+@tool
+def evaluate_qa_vs_known_categories() -> dict:
+    """Map every real QA fail to its closest known error category from the
+    Expected Errors & Incidents sheet. This is a category mapping, NOT a
+    scored evaluation — that sheet has no per-rule ground truth, so no
+    precision/recall is reported for it. Requires qa_check to have run
+    first."""
+    return evaluation_real.evaluate_qa_against_categories()
+
+
 # ---- Evaluation specialist ---------------------------------------------------
 
 @tool
@@ -333,4 +380,8 @@ SPECIALIST_TOOLS = [
     submit_for_approval,
     log_decision,
     run_full_review,
+    chat_lookup,
+    chat_reasoning,
+    evaluate_anomalies_vs_answer_key,
+    evaluate_qa_vs_known_categories,
 ]

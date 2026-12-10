@@ -11,7 +11,7 @@ import pandas as pd
 
 from db import get_conn, init_schema
 import synthetic_data
-from specialists import qa, monitoring, governance, evaluation, upload, provided_data, real_governance
+from specialists import qa, monitoring, governance, evaluation, upload, provided_data, real_governance, evaluation_real
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
 COLOR_BUDGET = "#f47230"      # orange
@@ -48,9 +48,25 @@ def campaign_days() -> int:
     conn = get_conn()
     rows = conn.execute("SELECT MIN(start_date) AS s, MAX(end_date) AS e FROM media_plan").fetchdf()
     conn.close()
-    if rows.empty or rows.iloc[0]["s"] is None:
+    if rows.empty or pd.isna(rows.iloc[0]["s"]) or pd.isna(rows.iloc[0]["e"]):
         return 0
-    return (rows.iloc[0]["e"] - rows.iloc[0]["s"]).days + 1
+    return int((rows.iloc[0]["e"] - rows.iloc[0]["s"]).days) + 1
+
+
+def _record_data_health(file_label: str, issues: list, rows_seen: int | None = None) -> None:
+    """Log what a messy upload was skipped/rejected for and why, so the Data
+    health panel can show a running record across every upload attempt this
+    session — not just the most recent one."""
+    import datetime
+
+    if "data_health_log" not in st.session_state:
+        st.session_state["data_health_log"] = []
+    st.session_state["data_health_log"].append({
+        "time": datetime.datetime.now().strftime("%H:%M:%S"),
+        "file": file_label,
+        "rows_seen": rows_seen,
+        "issues": issues,
+    })
 
 
 st.title("Campaign QA & Monitoring Copilot")
@@ -64,6 +80,7 @@ with st.sidebar:
             plan_df = pd.read_csv(plan_file)
         except Exception as e:
             st.error(f"Could not read CSV: {e}")
+            _record_data_health(plan_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
             plan_df = None
 
         if plan_df is not None:
@@ -77,6 +94,7 @@ with st.sidebar:
             else:
                 st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
                 st.dataframe(check["issues"], use_container_width=True)
+                _record_data_health(plan_file.name, check["issues"], check["rows"])
 
     with st.expander("Expected media plan columns"):
         st.code(", ".join(upload.MEDIA_PLAN_COLUMNS.keys()))
@@ -90,6 +108,7 @@ with st.sidebar:
             perf_df = pd.read_csv(perf_file)
         except Exception as e:
             st.error(f"Could not read CSV: {e}")
+            _record_data_health(perf_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
             perf_df = None
 
         if perf_df is not None:
@@ -104,9 +123,11 @@ with st.sidebar:
                     else:
                         st.error(f"{len(result['issues'])} problem(s) found:")
                         st.dataframe(result["issues"], use_container_width=True)
+                        _record_data_health(perf_file.name, result["issues"], result["rows"])
             else:
                 st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
                 st.dataframe(check["issues"], use_container_width=True)
+                _record_data_health(perf_file.name, check["issues"], check["rows"])
 
     with st.expander("Expected DSP export columns"):
         st.code(", ".join(upload.DAILY_PERFORMANCE_COLUMNS.keys()))
@@ -120,6 +141,7 @@ with st.sidebar:
             checklist_df = pd.read_csv(checklist_file)
         except Exception as e:
             st.error(f"Could not read CSV: {e}")
+            _record_data_health(checklist_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
             checklist_df = None
 
         if checklist_df is not None:
@@ -133,6 +155,7 @@ with st.sidebar:
             else:
                 st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
                 st.dataframe(check["issues"], use_container_width=True)
+                _record_data_health(checklist_file.name, check["issues"], check["rows"])
 
     with st.expander("Expected QA checklist columns"):
         st.code(", ".join(upload.QA_CHECKLIST_COLUMNS.keys()) + ", compare_field, param (optional)")
@@ -151,6 +174,7 @@ with st.sidebar:
             pacing_df = pd.read_csv(pacing_file)
         except Exception as e:
             st.error(f"Could not read CSV: {e}")
+            _record_data_health(pacing_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
             pacing_df = None
 
         if pacing_df is not None:
@@ -164,6 +188,7 @@ with st.sidebar:
             else:
                 st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
                 st.dataframe(check["issues"], use_container_width=True)
+                _record_data_health(pacing_file.name, check["issues"], check["rows"])
 
     with st.expander("Expected pacing doc columns"):
         st.code(", ".join(upload.PACING_RULES_COLUMNS.keys()) + ", comparison (optional)")
@@ -234,6 +259,18 @@ with st.sidebar:
         with st.expander("Injected ground-truth errors (for eval)"):
             st.json(st.session_state["last_summary"]["injected_ground_truth_errors"])
 
+    st.divider()
+    st.header("Data health")
+    _health_log = st.session_state.get("data_health_log", [])
+    if not _health_log:
+        st.caption("No upload problems this session — every file loaded cleanly.")
+    else:
+        st.caption(f"{len(_health_log)} upload(s) had problems — shown newest first.")
+        for entry in reversed(_health_log):
+            rows_note = f", {entry['rows_seen']} row(s) seen" if entry["rows_seen"] is not None else ""
+            with st.expander(f"⚠️ {entry['time']} — {entry['file']}{rows_note}"):
+                st.dataframe(entry["issues"], use_container_width=True)
+
 if not has_plan() and not has_real_data():
     st.info(
         "No media plan loaded yet. Click \"Ingest provided files\" to use the real "
@@ -251,6 +288,7 @@ def has_real_monitoring() -> bool:
 tabs = ["Real Data QA"] if has_real_data() else []
 tabs += ["Real Data Monitoring"] if has_real_data() else []
 tabs += ["Approval Queue", "Audit Log"] if has_real_data() else []
+tabs += ["Real Data Evaluation"] if has_real_data() else []
 tabs += ["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation", "Copilot Chat"]
 _tab_objs = st.tabs(tabs)
 _tab_map = dict(zip(tabs, _tab_objs))
@@ -632,6 +670,61 @@ if has_real_data():
                     file_name="campaignqa_audit_log.csv", mime="text/csv",
                 )
 
+# ---- Real Data Evaluation (Step 6.2) -----------------------------------------
+if has_real_data():
+    with _tab_map["Real Data Evaluation"]:
+        st.subheader("🎯 Anomaly detection vs. answer key")
+        st.caption("Evaluated on synthetic labelled data — the daily delivery history "
+                   "anomaly_detect runs against is generated, with known anomalies planted "
+                   "and saved to an answer key before detection runs.")
+        try:
+            anomaly_eval = evaluation_real.evaluate_anomalies_against_answer_key()
+        except Exception as e:
+            anomaly_eval = None
+            st.error(f"Could not evaluate anomaly detection: {e}")
+
+        if anomaly_eval is not None:
+            if anomaly_eval["status"] == "no_answer_key":
+                st.info("No answer key yet — run anomaly_detect (or Run full review) first.")
+            else:
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Planted anomalies", anomaly_eval["planted"])
+                c2.metric("Caught", anomaly_eval["caught"])
+                c3.metric("Precision", f"{anomaly_eval['precision']:.0%}" if anomaly_eval["precision"] is not None else "—")
+                c4.metric("Recall", f"{anomaly_eval['recall']:.0%}" if anomaly_eval["recall"] is not None else "—")
+
+                st.markdown(f"**Misses ({len(anomaly_eval['misses'])})** — planted anomalies not caught by any finding:")
+                if anomaly_eval["misses"]:
+                    st.dataframe(pd.DataFrame(anomaly_eval["misses"]), use_container_width=True, hide_index=True)
+                else:
+                    st.caption("None — every planted anomaly was caught.")
+
+                st.markdown(f"**False positives ({len(anomaly_eval['false_positives'])})** — flagged but not planted:")
+                if anomaly_eval["false_positives"]:
+                    st.dataframe(pd.DataFrame(anomaly_eval["false_positives"]), use_container_width=True, hide_index=True)
+                else:
+                    st.caption("None.")
+
+        st.divider()
+        st.subheader("🗂️ QA fails vs. known setup issue categories")
+        st.caption(
+            "The 'Expected Errors & Incidents' sheet is a free-text list of error "
+            "CATEGORIES, not a per-rule pass/fail ground truth — so this is a "
+            "category mapping, not a scored evaluation (no precision/recall for QA)."
+        )
+        try:
+            qa_eval = evaluation_real.evaluate_qa_against_categories()
+        except Exception as e:
+            qa_eval = None
+            st.error(f"Could not evaluate QA fails: {e}")
+
+        if qa_eval is not None:
+            if qa_eval["total_fails"] == 0:
+                st.info("No QA fails yet — run qa_check (or Run full review) first.")
+            else:
+                st.caption(qa_eval["note"])
+                st.dataframe(pd.DataFrame(qa_eval["mapped"]), use_container_width=True, hide_index=True)
+
 # ---- Overview ---------------------------------------------------------------
 with tab_overview:
     conn = get_conn()
@@ -678,7 +771,7 @@ with tab_qa:
 with tab_monitor:
     st.subheader("Replay daily performance")
     days = campaign_days()
-    day_offset = st.slider("Day (0 = campaign start)", 0, max(days - 1, 0), 0)
+    day_offset = st.slider("Day (0 = campaign start)", 0, max(days - 1, 1), 0)
     col1, col2 = st.columns(2)
     if col1.button("Replay this day"):
         st.session_state["day_result"] = monitoring.replay_day(day_offset)
@@ -772,10 +865,15 @@ with tab_chat:
         return Agent(
             model=load_model(),
             system_prompt=(
-                "You are the Campaign QA and Monitoring Copilot. Answer questions "
-                "about the loaded campaign's findings, approval queue, and detection "
-                "accuracy. Use dashboard_snapshot for current state and delegate to "
-                "the matching specialist tool for anything deeper."
+                "You are the Campaign QA and Monitoring Copilot. ANY chat message, "
+                "including ones that look unrelated to campaigns (general knowledge, "
+                "off-topic small talk), MUST be answered by delegating to chat_lookup "
+                "(simple direct lookups) or chat_reasoning (anything needing "
+                "comparison/summary/explanation across multiple items) — never answer "
+                "yourself or from your own knowledge. Both are grounded strictly in "
+                "the currently loaded QA findings, monitoring findings, approval "
+                "queue, and audit log, cite the finding/queue/audit id behind every "
+                "claim, and say there's not enough evidence rather than guessing."
             ),
             tools=SPECIALIST_TOOLS,
         )
