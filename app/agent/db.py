@@ -93,6 +93,63 @@ def init_schema():
         )
     """)
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS pacing_results (
+            mp_row_id VARCHAR,
+            io_id VARCHAR,
+            budget DOUBLE,
+            flight_start DATE,
+            flight_end DATE,
+            duration_days INTEGER,
+            spend_to_date DOUBLE,
+            expected_spend_to_date DOUBLE,
+            pacing_ratio DOUBLE,
+            status VARCHAR,
+            evidence VARCHAR,
+            source VARCHAR,
+            formula VARCHAR,
+            thresholds VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS synthetic_daily_history (
+            io_id VARCHAR,
+            mp_row_id VARCHAR,
+            day_index INTEGER,
+            date DATE,
+            spend DOUBLE,
+            impressions DOUBLE,
+            clicks DOUBLE,
+            conversions DOUBLE,
+            ctr DOUBLE,
+            cpa DOUBLE,
+            is_synthetic BOOLEAN
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS synthetic_answer_key (
+            io_id VARCHAR,
+            day_index INTEGER,
+            date DATE,
+            anomaly_type VARCHAR,
+            description VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS monitoring_findings (
+            io_id VARCHAR,
+            mp_row_id VARCHAR,
+            anomaly_type VARCHAR,
+            description VARCHAR,
+            first_seen DATE,
+            last_seen DATE,
+            occurrence_count INTEGER,
+            detector VARCHAR,
+            evidence_days VARCHAR,
+            likely_cause VARCHAR,
+            recommended_action VARCHAR
+        )
+    """)
+    conn.execute("""
         CREATE SEQUENCE IF NOT EXISTS findings_seq START 1
     """)
     conn.execute("""
@@ -126,7 +183,8 @@ def init_schema():
 def reset_schema():
     conn = get_conn()
     for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue",
-              "qa_checklist", "pacing_rules", "provided_mp_dsp_match", "provided_qa_findings"]:
+              "qa_checklist", "pacing_rules", "provided_mp_dsp_match", "provided_qa_findings",
+              "pacing_results", "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings"]:
         conn.execute(f"DROP TABLE IF EXISTS {t}")
     conn.execute("DROP SEQUENCE IF EXISTS findings_seq")
     conn.execute("DROP SEQUENCE IF EXISTS queue_seq")

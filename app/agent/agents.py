@@ -6,7 +6,7 @@ tools directly.
 from strands import Agent, tool
 
 from model.load import load_model
-from specialists import qa, monitoring, governance, evaluation, provided_data
+from specialists import qa, monitoring, governance, evaluation, provided_data, pacing_engine, synthetic_monitoring
 from specialists.data_tools import generate_campaign_data, get_dashboard_snapshot
 
 
@@ -70,16 +70,48 @@ def monitoring_replay_range(num_days: int) -> dict:
     return monitoring.replay_all_days(num_days)
 
 
+@tool
+def pacing_check_provided_files() -> dict:
+    """Apply the pacing doc's own formula and thresholds (read live from
+    Pacing Sheet_Test.xlsx) to real DSP delivery vs the media plan's budget
+    and flight dates, for every line item Phase 1 matched. Reports budget,
+    flight dates, spend to date, expected spend to date, pacing ratio, and
+    status (On pace / Caution / Underdelivering), labeled as an agreed rule
+    from the pacing doc. Requires qa_check_provided_files to have run first.
+    """
+    return pacing_engine.run_pacing_check()
+
+
+@tool
+def detect_anomalies_synthetic() -> dict:
+    """Generate SYNTHETIC 30-day daily delivery history (spend, impressions,
+    clicks, conversions, CTR, CPA) per matched line item — the provided files
+    have no real day-by-day history, only snapshots — with 5 labeled
+    anomalies planted (spend spike, underdelivery, tracking failure, unusual
+    CPA, unusual CTR) and an answer key saved. Detects anomalies with a
+    rolling-baseline z-score plus Isolation Forest, groups repeats into one
+    finding per line item (first seen, last seen, count), and attaches a
+    Sonnet-generated likely cause + recommended action to each finding. Does
+    NOT queue anything for approval. Requires qa_check_provided_files to have
+    run first (reuses its matches).
+    """
+    return synthetic_monitoring.run_monitoring()
+
+
 monitoring_agent = Agent(
     model=load_model(),
     system_prompt=(
-        "You are the Daily Monitoring specialist for a campaign QA copilot. "
-        "Use monitoring_replay_day or monitoring_replay_range to replay daily "
-        "performance data against the media plan and detect budget pacing, "
-        "targeting/geo, and tracking/measurement setup errors. Summarize what "
-        "was found per day, calling out line items and error types clearly."
+        "You are the Monitoring specialist for a campaign QA copilot. For the "
+        "real client data, use pacing_check_provided_files (always cite it as "
+        "'Agreed rule: pacing doc' and show the formula/thresholds) and "
+        "detect_anomalies_synthetic (always label its output SYNTHETIC — it is "
+        "generated history, not real delivery data — and report each finding "
+        "with first/last seen, count, likely cause, and recommended action; "
+        "never say anything was approved or changed, only recommended). For "
+        "the synthetic demo path, use monitoring_replay_day/range instead. "
+        "Summarize findings clearly, grouped by line item."
     ),
-    tools=[monitoring_replay_day, monitoring_replay_range],
+    tools=[monitoring_replay_day, monitoring_replay_range, pacing_check_provided_files, detect_anomalies_synthetic],
 )
 
 

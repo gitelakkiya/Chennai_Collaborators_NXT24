@@ -207,7 +207,15 @@ if not has_plan() and not has_real_data():
     )
     st.stop()
 
+def has_real_monitoring() -> bool:
+    conn = get_conn()
+    n = conn.execute("SELECT COUNT(*) AS n FROM pacing_results").fetchdf().iloc[0]["n"]
+    conn.close()
+    return n > 0
+
+
 tabs = ["Real Data QA"] if has_real_data() else []
+tabs += ["Real Data Monitoring"] if has_real_data() else []
 tabs += ["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation", "Copilot Chat"]
 _tab_objs = st.tabs(tabs)
 _tab_map = dict(zip(tabs, _tab_objs))
@@ -343,6 +351,156 @@ if has_real_data():
             matches.style.apply(_confidence_color, axis=1),
             use_container_width=True,
         )
+
+# ---- Real Data Monitoring (Phase 2) -----------------------------------------
+if has_real_data():
+    with _tab_map["Real Data Monitoring"]:
+        st.caption(
+            "Pacing is computed live from real DSP delivery (pacing doc) against the real "
+            "media plan budget and flight dates. Daily history below is **SYNTHETIC** — none "
+            "of the provided files contain day-by-day delivery, only point-in-time snapshots."
+        )
+        if st.button("Run pacing + anomaly detection", type="primary"):
+            with st.spinner("Computing pacing and generating/detecting synthetic daily history (calls Sonnet per finding)..."):
+                from specialists import pacing_engine, synthetic_monitoring
+                pacing_engine.run_pacing_check()
+                synthetic_monitoring.run_monitoring()
+            st.rerun()
+
+        if not has_real_monitoring():
+            st.info("Click \"Run pacing + anomaly detection\" to compute this.")
+        else:
+            import json as _json
+
+            conn = get_conn()
+            pacing = conn.execute("SELECT * FROM pacing_results").fetchdf()
+            daily = conn.execute("SELECT * FROM synthetic_daily_history ORDER BY io_id, day_index").fetchdf()
+            answer_key = conn.execute("SELECT * FROM synthetic_answer_key").fetchdf()
+            findings = conn.execute("SELECT * FROM monitoring_findings").fetchdf()
+            conn.close()
+
+            # Every (io_id, date) flagged by ANY finding — used both to mark chart
+            # points and to exclude anomalous days when computing a clean baseline
+            # for the action feed below.
+            anomaly_by_day = {}
+            for _, f in findings.iterrows():
+                for d in _json.loads(f["evidence_days"]):
+                    anomaly_by_day[(f["io_id"], d["date"])] = f["anomaly_type"]
+
+            # ---- 1. Pacing table ----
+            st.subheader("📊 Pacing (real data)")
+            if not pacing.empty:
+                st.caption(f"Source: {pacing.iloc[0]['source']}")
+                st.code(pacing.iloc[0]["formula"] + "\nThresholds: " + pacing.iloc[0]["thresholds"], language=None)
+
+            def _status_color(row):
+                color = {"On pace": STATUS_GOOD, "Caution — underpacing": STATUS_WARNING,
+                         "Underdelivering": STATUS_CRITICAL}.get(row["status"], "")
+                return [f"color: {color}; font-weight: 600" if col == "status" else "" for col in row.index]
+
+            st.dataframe(
+                pacing[["mp_row_id", "io_id", "budget", "flight_start", "flight_end", "spend_to_date",
+                        "expected_spend_to_date", "pacing_ratio", "status", "evidence"]]
+                .style.apply(_status_color, axis=1),
+                use_container_width=True, hide_index=True,
+            )
+
+            st.divider()
+
+            # ---- 2. Charts: daily metric with rolling baseline band + anomalies marked ----
+            st.subheader("📈 Daily delivery (SYNTHETIC) with anomalies")
+            if daily.empty:
+                st.info("No synthetic daily history (no matched line item to generate it for).")
+            else:
+                import plotly.graph_objects as go
+
+                metric = st.selectbox("Metric", ["spend", "impressions", "clicks", "conversions", "ctr", "cpa"], index=0)
+                io_options = sorted(daily["io_id"].unique())
+                for io_id in io_options:
+                    series = daily[daily["io_id"] == io_id].sort_values("day_index")
+                    s = series[metric]
+                    baseline_mean = s.shift(1).rolling(7, min_periods=3).mean()
+                    baseline_std = s.shift(1).rolling(7, min_periods=3).std()
+                    upper, lower = baseline_mean + 2.5 * baseline_std, baseline_mean - 2.5 * baseline_std
+
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(x=series["date"], y=upper, mode="lines", line=dict(width=0),
+                                              showlegend=False, hoverinfo="skip"))
+                    fig.add_trace(go.Scatter(x=series["date"], y=lower, mode="lines", line=dict(width=0),
+                                              fill="tonexty", fillcolor="rgba(106,76,226,0.12)",
+                                              name="Rolling baseline band (±2.5σ)"))
+                    fig.add_trace(go.Scatter(x=series["date"], y=s, mode="lines+markers", name=metric,
+                                              line=dict(color=COLOR_TARGETING, width=2), marker=dict(size=5)))
+
+                    flagged = series[series.apply(lambda r: (r["io_id"], r["date"]) in anomaly_by_day, axis=1)]
+                    if not flagged.empty:
+                        fig.add_trace(go.Scatter(
+                            x=flagged["date"], y=flagged[metric], mode="markers+text", name="Anomaly",
+                            marker=dict(symbol="star", size=14, color=STATUS_CRITICAL,
+                                        line=dict(width=1, color="white")),
+                            text=[anomaly_by_day[(r["io_id"], r["date"])] for _, r in flagged.iterrows()],
+                            textposition="top center",
+                        ))
+
+                    fig.update_layout(
+                        title=f"Io Id {io_id} — {metric} (SYNTHETIC)", height=320,
+                        yaxis_title=metric, xaxis_title="", showlegend=True,
+                        margin=dict(t=40, b=20),
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+
+                with st.expander("Show raw daily data (table view)"):
+                    st.dataframe(daily, use_container_width=True, hide_index=True)
+                with st.expander("Show planted anomaly answer key (SYNTHETIC ground truth)"):
+                    st.dataframe(answer_key, use_container_width=True, hide_index=True)
+
+            st.divider()
+
+            # ---- 3. Action feed ----
+            st.subheader(f"🔔 Action feed — {len(findings)} grouped finding(s) (no approvals queued yet)")
+            if findings.empty:
+                st.success("No anomalies detected.")
+            else:
+                def _is_missing(v):
+                    return v is None or (isinstance(v, float) and pd.isna(v))
+
+                def _fmt_money(v):
+                    return "n/a" if _is_missing(v) else f"${v:,.0f}"
+
+                def _fmt_pct(v):
+                    return "n/a" if _is_missing(v) else f"{v:.2%}"
+
+                for _, f in findings.iterrows():
+                    flagged_days = _json.loads(f["evidence_days"]) if isinstance(f["evidence_days"], str) else f["evidence_days"]
+                    # Baseline = this line item's own non-anomalous days (excludes
+                    # every day flagged by ANY finding, not just this one) — never
+                    # a flagged day, so "expected" never equals "actual".
+                    clean = daily[(daily["io_id"] == f["io_id"])
+                                  & (~daily.apply(lambda r: (r["io_id"], r["date"]) in anomaly_by_day, axis=1))]
+                    baseline = {"spend": clean["spend"].median(), "ctr": clean["ctr"].median(),
+                                "cpa": clean["cpa"].median()} if not clean.empty else {"spend": None, "ctr": None, "cpa": None}
+                    valid_cpas = [d["cpa"] for d in flagged_days if not _is_missing(d["cpa"])]
+                    actual = {"spend": sum(d["spend"] for d in flagged_days) / len(flagged_days),
+                              "ctr": sum(d["ctr"] for d in flagged_days) / len(flagged_days),
+                              "cpa": (sum(valid_cpas) / len(valid_cpas)) if valid_cpas else None}
+                    with st.container(border=True):
+                        st.markdown(
+                            f"<span style='color:{STATUS_CRITICAL}'>●</span> "
+                            f"**{f['anomaly_type'].replace('_', ' ').title()}** · Io Id `{f['io_id']}` "
+                            f"· first seen {f['first_seen']}, last seen {f['last_seen']}, {f['occurrence_count']} day(s) "
+                            f"· detector: {f['detector']}",
+                            unsafe_allow_html=True,
+                        )
+                        st.caption(f["description"] + "  (SYNTHETIC data)")
+                        cc1, cc2 = st.columns(2)
+                        cc1.markdown(f"**Expected (baseline, non-anomalous days):** spend {_fmt_money(baseline['spend'])}, "
+                                     f"CTR {_fmt_pct(baseline['ctr'])}, CPA {_fmt_money(baseline['cpa'])}")
+                        cc2.markdown(f"**Actual (avg over flagged day(s)):** spend {_fmt_money(actual['spend'])}, "
+                                     f"CTR {_fmt_pct(actual['ctr'])}, CPA {_fmt_money(actual['cpa'])}")
+                        st.markdown(f"**Evidence:** {f['occurrence_count']} day(s) between {f['first_seen']} and {f['last_seen']} "
+                                    f"(synthetic_daily_history, Io Id {f['io_id']})")
+                        st.markdown(f"**Likely cause:** {f['likely_cause']}")
+                        st.markdown(f"**Recommended action:** {f['recommended_action']}")
 
 # ---- Overview ---------------------------------------------------------------
 with tab_overview:
