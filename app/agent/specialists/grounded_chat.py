@@ -100,25 +100,45 @@ def build_grounding_context() -> str:
     return "\n\n".join([_qa_context(), _monitoring_context(), _queue_context(), _audit_context()])
 
 
+_UNAVAILABLE_MESSAGE = (
+    "The AI explanation is temporarily unavailable (the model is being throttled or timed "
+    "out after retries). The underlying QA findings, monitoring findings, approval queue, "
+    "and audit log are unaffected — please try the question again in a moment."
+)
+
+
 def grounded_lookup(question: str) -> str:
     """Simple, direct lookup against QA findings / monitoring findings /
     approval queue / audit log — e.g. 'what's the status of queue item X',
     'what did rule 27 fail on'. Uses Haiku since this is retrieval, not
-    reasoning."""
+    reasoning. Retries on throttle/timeout, then falls back to a plain
+    unavailable message — never a raw exception/stack trace."""
     from strands import Agent
+
+    from specialists.llm_resilience import call_with_retry
 
     agent = Agent(model=load_explain_model(), system_prompt=GROUNDING_SYSTEM_RULES)
     prompt = f"CONTEXT:\n{build_grounding_context()}\n\nQUESTION: {question}"
-    return str(agent(prompt))
+    try:
+        return str(call_with_retry(agent, prompt))
+    except Exception:
+        return _UNAVAILABLE_MESSAGE
 
 
 def grounded_reasoning(question: str) -> str:
     """Comparative or explanatory questions that require reasoning across
     multiple findings/queue items/audit entries — e.g. 'why is this line
     flagged senior approval', 'summarize all underdelivering lines'. Uses
-    Sonnet since this is reasoning, not plain retrieval."""
+    Sonnet since this is reasoning, not plain retrieval. Retries on
+    throttle/timeout, then falls back to a plain unavailable message —
+    never a raw exception/stack trace."""
     from strands import Agent
+
+    from specialists.llm_resilience import call_with_retry
 
     agent = Agent(model=load_model(), system_prompt=GROUNDING_SYSTEM_RULES)
     prompt = f"CONTEXT:\n{build_grounding_context()}\n\nQUESTION: {question}"
-    return str(agent(prompt))
+    try:
+        return str(call_with_retry(agent, prompt))
+    except Exception:
+        return _UNAVAILABLE_MESSAGE

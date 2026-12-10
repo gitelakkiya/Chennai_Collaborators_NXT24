@@ -69,6 +69,20 @@ def _record_data_health(file_label: str, issues: list, rows_seen: int | None = N
     })
 
 
+def _run_safely(fn, *args, friendly: str = "Something went wrong running that action.", **kwargs):
+    """Run an action that touches Bedrock/DynamoDB/AgentCore and never let a
+    raw exception/stack trace reach the UI — show a short friendly message
+    instead (with the real error tucked into a collapsed expander for anyone
+    who needs it), and return None on failure so callers can skip rendering."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as e:
+        st.error(friendly)
+        with st.expander("Technical details"):
+            st.code(str(e))
+        return None
+
+
 st.title("Campaign QA & Monitoring Copilot")
 
 with st.sidebar:
@@ -220,8 +234,11 @@ with st.sidebar:
     )
     if st.button("Ingest provided files", type="primary"):
         with st.spinner("Matching media plan lines to DSP insertion orders..."):
-            st.session_state["ingest_result"] = provided_data.ingest_provided_files()
-        st.rerun()
+            result = _run_safely(provided_data.ingest_provided_files,
+                                  friendly="Could not ingest the provided files.")
+        if result is not None:
+            st.session_state["ingest_result"] = result
+            st.rerun()
     if "ingest_result" in st.session_state:
         r = st.session_state["ingest_result"]
         st.success(
@@ -251,13 +268,17 @@ with st.sidebar:
                     tools=SPECIALIST_TOOLS,
                 )
 
-            response, path_used = invoke_orchestrator(
+            outcome = _run_safely(
+                invoke_orchestrator,
                 "Run a full review of the real client files now and report the summary "
                 "(QA fails, pacing lines checked, monitoring findings, approval queue totals).",
                 _local_full_review_agent,
+                friendly="Could not run the full review (AgentCore and the local fallback both failed).",
             )
+        if outcome is not None:
+            response, path_used = outcome
             st.session_state["full_review_result"] = {"response": response, "path_used": path_used}
-        st.rerun()
+            st.rerun()
     if "full_review_result" in st.session_state:
         r = st.session_state["full_review_result"]
         st.success(f"Ran via **{r['path_used']}**:")
@@ -285,6 +306,42 @@ with st.sidebar:
             rows_note = f", {entry['rows_seen']} row(s) seen" if entry["rows_seen"] is not None else ""
             with st.expander(f"⚠️ {entry['time']} — {entry['file']}{rows_note}"):
                 st.dataframe(entry["issues"], use_container_width=True)
+
+    st.divider()
+    st.header("Reset demo")
+    st.caption(
+        "Clears the approval queue and audit log (DynamoDB) for a clean live "
+        "demo run — the reset itself is recorded as the one audit entry left "
+        "behind. Media plan / DSP data in DuckDB is untouched."
+    )
+    _pending_writes = _run_safely(real_governance.list_pending_writes,
+                                   friendly="Could not check for locally-queued writes.") or []
+    if _pending_writes:
+        st.warning(f"{len(_pending_writes)} write(s) are queued locally because DynamoDB was "
+                   "unavailable when they were attempted — they have not been lost.")
+        if st.button("Retry syncing those now"):
+            flush_result = _run_safely(real_governance.flush_pending_writes,
+                                        friendly="Could not sync the locally-queued writes.")
+            if flush_result is not None:
+                st.success(f"Synced {flush_result['flushed']}; {flush_result['still_pending']} still pending.")
+                st.rerun()
+    if st.session_state.get("confirm_reset_demo"):
+        st.warning("This will permanently clear every approval-queue item and audit entry. Are you sure?")
+        cc1, cc2 = st.columns(2)
+        if cc1.button("Yes, reset now", type="primary"):
+            result = _run_safely(real_governance.reset_demo, friendly="Could not reset the demo state.")
+            st.session_state["confirm_reset_demo"] = False
+            if result is not None:
+                st.success(f"Reset complete — cleared {result['cleared_queue_items']} queue item(s) "
+                           f"and {result['cleared_audit_entries']} audit entr(y/ies).")
+                st.rerun()
+        if cc2.button("Cancel"):
+            st.session_state["confirm_reset_demo"] = False
+            st.rerun()
+    else:
+        if st.button("🧹 Reset demo"):
+            st.session_state["confirm_reset_demo"] = True
+            st.rerun()
 
 _no_data_loaded = not has_plan() and not has_real_data()
 
@@ -349,6 +406,21 @@ with _tab_map["Generic Upload"]:
 
     mp_upload = st.file_uploader("Media plan (any layout) — CSV or XLSX", key="generic_mp_upload")
     dsp_upload = st.file_uploader("DSP export (any layout) — CSV or XLSX", key="generic_dsp_upload")
+    checklist_upload = st.file_uploader(
+        "QA checklist (optional) — CSV, columns: rule_id, field, compare_field, check_type, param, severity, description",
+        type="csv", key="generic_checklist_upload",
+    )
+    if checklist_upload is not None:
+        checklist_df = _run_safely(pd.read_csv, checklist_upload, friendly="Could not read the QA checklist CSV.")
+        st.session_state["generic_checklist_df"] = checklist_df
+    if checklist_upload is None:
+        st.session_state["generic_checklist_df"] = None
+    if st.session_state.get("generic_checklist_df") is not None:
+        st.success(f"✅ {len(st.session_state['generic_checklist_df'])} agreed rule(s) loaded from your checklist — "
+                   "these will be used instead of the generic check set.")
+    else:
+        st.caption("ℹ️ No QA checklist uploaded — the generic check set (budget/dates/status/currency/format/"
+                   "targeting) will be used instead.")
 
     if mp_upload is not None and st.session_state.get("generic_mp_filename") != mp_upload.name:
         try:
@@ -389,20 +461,34 @@ with _tab_map["Generic Upload"]:
             confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
                                           key="generic_confirmed_by", value="workshop user")
             if st.button("✅ Confirm mapping and run pipeline", type="primary", disabled=not confirmed_by.strip()):
-                with st.spinner("Confirming mapping, matching lines, running QA/pacing/monitoring..."):
+                def _confirm_and_run():
                     run_id = generic_pipeline.new_run_id("generic")
                     generic_pipeline.create_run(run_id, "generic", mp_ing["filename"], dsp_ing["filename"])
                     generic_pipeline.confirm_mapping(run_id, "media_plan", mp_ing["columns"], mp_mapping, confirmed_by)
                     generic_pipeline.confirm_mapping(run_id, "dsp_export", dsp_ing["columns"], dsp_mapping, confirmed_by)
                     mp_mapped_df = column_mapping.apply_mapping(mp_ing["dataframe"], mp_mapping)
                     dsp_mapped_df = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_mapping)
-                    result = generic_pipeline.run_generic_pipeline(run_id, mp_mapped_df, dsp_mapped_df)
+                    result = generic_pipeline.run_generic_pipeline(
+                        run_id, mp_mapped_df, dsp_mapped_df,
+                        checklist_df=st.session_state.get("generic_checklist_df"),
+                    )
+                    return run_id, result
+
+                with st.spinner("Confirming mapping, matching lines, running QA/pacing/monitoring..."):
+                    outcome = _run_safely(_confirm_and_run, friendly="Could not run the pipeline on this mapping.")
+                if outcome is not None:
+                    run_id, result = outcome
                     st.session_state["generic_run_result"] = result
                     st.session_state["active_run_id"] = run_id
-                st.rerun()
+                    st.rerun()
 
     if "generic_run_result" in st.session_state:
         r = st.session_state["generic_run_result"]
+        if r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE:
+            st.caption(f"✅ Used **{r['rules_applied']} agreed rule(s)** from the uploaded QA checklist.")
+        else:
+            st.caption(f"ℹ️ No QA checklist uploaded for this run — used the **{r['rules_applied']} generic "
+                       "check(s)** (canonical fields) instead.")
         st.success(
             f"Run **{r['run_id']}** complete: {r['media_plan_lines']} MP line(s), {r['dsp_lines']} DSP line(s), "
             f"{r['matched_lines']} matched; {r['qa_fails']} of {r['qa_findings']} QA checks failed; "
@@ -552,11 +638,16 @@ if has_real_data():
             "of the provided files contain day-by-day delivery, only point-in-time snapshots."
         )
         if st.button("Run pacing + anomaly detection", type="primary"):
-            with st.spinner("Computing pacing and generating/detecting synthetic daily history (calls Sonnet per finding)..."):
+            def _run_pacing_and_monitoring():
                 from specialists import pacing_engine, synthetic_monitoring
                 pacing_engine.run_pacing_check()
                 synthetic_monitoring.run_monitoring()
-            st.rerun()
+
+            with st.spinner("Computing pacing and generating/detecting synthetic daily history (calls Sonnet per finding)..."):
+                outcome = _run_safely(_run_pacing_and_monitoring,
+                                       friendly="Could not run pacing + anomaly detection.")
+            if outcome is not None:
+                st.rerun()
 
         _run_id = st.session_state.get("active_run_id", "provided-files")
         st.caption(f"Showing run: **{_run_id}**")
@@ -747,11 +838,19 @@ if has_real_data():
                     reason = st.text_input("Reason (required to approve or reject)", key=f"reason-{item['queue_id']}")
                     cc3, cc4 = st.columns(2)
                     if cc3.button("✅ Approve", key=f"approve-{item['queue_id']}", disabled=not reason.strip()):
-                        real_governance.decide(item["queue_id"], True, reason)
-                        st.rerun()
+                        decision = _run_safely(real_governance.decide, item["queue_id"], True, reason,
+                                                friendly="Could not record the approval.")
+                        if decision and decision["status"] == "queued_locally":
+                            st.warning(decision["warning"])
+                        if decision is not None:
+                            st.rerun()
                     if cc4.button("❌ Reject", key=f"reject-{item['queue_id']}", disabled=not reason.strip()):
-                        real_governance.decide(item["queue_id"], False, reason)
-                        st.rerun()
+                        decision = _run_safely(real_governance.decide, item["queue_id"], False, reason,
+                                                friendly="Could not record the rejection.")
+                        if decision and decision["status"] == "queued_locally":
+                            st.warning(decision["warning"])
+                        if decision is not None:
+                            st.rerun()
 
             st.divider()
             st.subheader(f"Decided — {len(decided)}")
@@ -889,11 +988,19 @@ with tab_qa:
         st.session_state["qa_result"] = qa.run_pre_launch_qa()
     result = st.session_state.get("qa_result")
     if result:
-        if result["status"] == "ok":
-            st.success(f"All {result['line_items_checked']} line items passed structural QA.")
+        if result["status"] == "no_plan":
+            st.info("No plan loaded yet.")
         else:
-            st.warning(f"{len(result['issues'])} issue(s) found across {result['line_items_checked']} line items.")
-            st.dataframe(result["issues"], use_container_width=True)
+            if result["rule_source"] == "Agreed rule":
+                st.caption(f"✅ Using **{result['rules_applied']} agreed rule(s)** from your uploaded QA checklist.")
+            else:
+                st.caption(f"ℹ️ No QA checklist uploaded — using **{result['rules_applied']} Copilot-suggested "
+                           "check(s)** (generic structural checks) instead.")
+            if result["status"] == "ok":
+                st.success(f"All {result['line_items_checked']} line items passed structural QA.")
+            else:
+                st.warning(f"{len(result['issues'])} issue(s) found across {result['line_items_checked']} line items.")
+                st.dataframe(result["issues"], use_container_width=True)
 
 # ---- Daily Monitoring ----------------------------------------------------------
 with tab_monitor:
@@ -1026,9 +1133,13 @@ with tab_chat:
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
                 from agentcore_client import invoke_orchestrator
-                response, path_used = invoke_orchestrator(
-                    prompt, _local_orchestrator, session_id=st.session_state["chat_session_id"]
+                outcome = _run_safely(
+                    invoke_orchestrator, prompt, _local_orchestrator,
+                    session_id=st.session_state["chat_session_id"],
+                    friendly="Could not get a response (AgentCore and the local fallback both failed).",
                 )
-            st.caption(f"via {path_used}")
-            st.write(response)
-        st.session_state["chat_history"].append(("assistant", response, path_used))
+            if outcome is not None:
+                response, path_used = outcome
+                st.caption(f"via {path_used}")
+                st.write(response)
+                st.session_state["chat_history"].append(("assistant", response, path_used))

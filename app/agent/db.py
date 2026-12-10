@@ -215,6 +215,19 @@ def init_schema():
             decided_at TIMESTAMP
         )
     """)
+    conn.execute("""
+        CREATE SEQUENCE IF NOT EXISTS pending_dynamo_write_seq START 1
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_dynamo_writes (
+            id BIGINT PRIMARY KEY DEFAULT nextval('pending_dynamo_write_seq'),
+            table_name VARCHAR,
+            operation VARCHAR,
+            payload_json VARCHAR,
+            created_at TIMESTAMP DEFAULT current_timestamp,
+            flushed BOOLEAN DEFAULT false
+        )
+    """)
     conn.close()
 
 
@@ -223,9 +236,10 @@ def reset_schema():
     for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue",
               "qa_checklist", "pacing_rules", "provided_mp_dsp_match", "provided_qa_findings",
               "pacing_results", "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings",
-              "runs", "mapping_profiles"]:
+              "runs", "mapping_profiles", "pending_dynamo_writes"]:
         conn.execute(f"DROP TABLE IF EXISTS {t}")
     conn.execute("DROP SEQUENCE IF EXISTS findings_seq")
     conn.execute("DROP SEQUENCE IF EXISTS queue_seq")
+    conn.execute("DROP SEQUENCE IF EXISTS pending_dynamo_write_seq")
     conn.close()
     init_schema()

@@ -271,6 +271,7 @@ def recommend_action(finding: dict) -> dict:
         import json
 
         from model.load import load_model
+        from specialists.llm_resilience import call_with_retry
         from strands import Agent
 
         agent = Agent(
@@ -289,12 +290,18 @@ def recommend_action(finding: dict) -> dict:
             f"occurred on {finding['count']} day(s)\n"
             f"Sample day evidence: {finding['evidence_days'][0]}\n"
         )
-        raw = str(agent(prompt)).strip()
+        raw = str(call_with_retry(agent, prompt)).strip()
         start, end = raw.find("{"), raw.rfind("}")
+        if start == -1 or end == -1:
+            raise ValueError("Model reply had no JSON object")
         parsed = json.loads(raw[start:end + 1])
+        cause = parsed.get("likely_cause")
+        action = parsed.get("recommended_action")
+        if not isinstance(cause, str) or not isinstance(action, str) or not cause.strip() or not action.strip():
+            raise ValueError("Model reply missing required string fields")
         return {
-            "likely_cause": parsed.get("likely_cause") or fallback_cause,
-            "recommended_action": parsed.get("recommended_action") or fallback_action,
+            "likely_cause": cause,
+            "recommended_action": action,
             "generated_by": "Sonnet",
         }
     except Exception:

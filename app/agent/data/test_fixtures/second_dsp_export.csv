@@ -1,0 +1,4 @@
+InsertionOrderID,InsertionOrderName,Budget,Currency,FlightStart,FlightEnd,Status,SpendToDate,CreativeFormat,Audience
+9000001,Nordic Display Prospecting Q2,45000,EUR,2026-04-03,2026-04-30,Active,18000,Banner,18-34 Nordic
+9000002,Nordic Video Awareness Q2,60000,EUR,2026-04-01,2026-04-30,Active,31000,Bumper,25-54 Nordic
+9000004,Nordic Native Content Q2,22500,EUR,2026-04-10,2026-04-30,Paused,4000,Native,25-44 Nordic

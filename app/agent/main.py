@@ -48,7 +48,14 @@ DEFAULT_SYSTEM_PROMPT = (
     "If no campaign data is loaded yet, offer to call generate_sample_campaign "
     "to create a random sample media plan + daily performance history to work "
     "with, or run_full_review for the real client files. Always delegate domain "
-    "work to the matching tool rather than answering from your own knowledge."
+    "work to the matching tool rather than answering from your own knowledge.\n\n"
+    "To demonstrate the generic (any-layout) pipeline on a SECOND, differently-"
+    "shaped media plan + DSP export (different columns, currency, date format "
+    "than the real client files), use run_demo_second_plan — this is the tool "
+    "for any request mentioning 'the second plan', 'second media plan', or "
+    "'demo second plan'; do not confuse it with generate_sample_campaign "
+    "(which creates a brand-new random synthetic plan, not this fixed demo "
+    "fixture). Use list_pipeline_runs to see the run_id it produced."
 )
 
 init_schema()

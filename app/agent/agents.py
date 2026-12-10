@@ -227,6 +227,8 @@ def explain_finding(queue_id: str) -> str:
     if item is None:
         return f"No queue item found with id {queue_id}."
 
+    from specialists.llm_resilience import call_with_retry
+
     agent = Agent(
         model=load_explain_model(),
         system_prompt=(
@@ -239,7 +241,13 @@ def explain_finding(queue_id: str) -> str:
         f"Finding: {item['finding']}. Evidence: {item['evidence']}. "
         f"Proposed change: {item['proposed_change']}. Risk tier: {item['risk_tier']}."
     )
-    return str(agent(prompt))
+    try:
+        return str(call_with_retry(agent, prompt))
+    except Exception:
+        return (
+            f"{item['finding']} (plain-language explanation unavailable right now — "
+            "the model is being throttled or timed out; the finding details above are unaffected)."
+        )
 
 
 @tool
@@ -260,6 +268,20 @@ def log_decision(queue_id: str, approve: bool, reason: str) -> dict:
     decide on your own. Approving only marks the item 'Approved - ready to
     apply'; nothing is pushed to the live DSP."""
     return real_governance.decide(queue_id, approve, reason)
+
+
+@tool
+def run_demo_second_plan() -> dict:
+    """Run the generic (any-layout) pipeline end to end against the bundled
+    demo 'second media plan' + DSP export — a different column layout/
+    currency/date format than the real client files, used to demonstrate
+    that the generic pipeline works on ANY media plan, not just the one
+    client's. Fills the approval queue the same way qa_check/run_full_review
+    does for the real files, tagged with its own run_id (see
+    list_pipeline_runs)."""
+    from specialists import generic_pipeline
+
+    return generic_pipeline.run_demo_second_plan()
 
 
 @tool
@@ -389,6 +411,7 @@ SPECIALIST_TOOLS = [
     submit_for_approval,
     log_decision,
     run_full_review,
+    run_demo_second_plan,
     list_pipeline_runs,
     chat_lookup,
     chat_reasoning,

@@ -39,6 +39,71 @@ def _dynamodb():
     return boto3.resource("dynamodb")
 
 
+def _queue_locally(table_name: str, operation: str, payload: dict) -> None:
+    """DynamoDB is unreachable (down/throttled past retries) — never lose the
+    write. Park it in DuckDB (survives this process) so it can be flushed
+    once DynamoDB recovers, and the caller can warn the human instead of
+    crashing."""
+    from db import get_conn, init_schema
+
+    init_schema()
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO pending_dynamo_writes (table_name, operation, payload_json) VALUES (?, ?, ?)",
+        [table_name, operation, json.dumps(payload, default=str)],
+    )
+    conn.close()
+
+
+def list_pending_writes() -> list[dict]:
+    """Writes queued locally because DynamoDB was unavailable when they were
+    attempted, not yet flushed back."""
+    from db import get_conn, init_schema
+
+    init_schema()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM pending_dynamo_writes WHERE flushed = false ORDER BY created_at"
+    ).fetchdf().to_dict("records")
+    conn.close()
+    return rows
+
+
+def flush_pending_writes() -> dict:
+    """Retry every locally-queued write against DynamoDB now (e.g. a human
+    clicked 'retry' after confirming DynamoDB is back). Each write is retried
+    independently; a write that fails again stays queued for next time."""
+    from db import get_conn, init_schema
+
+    init_schema()
+    pending = list_pending_writes()
+    flushed, still_pending = 0, 0
+    conn = get_conn()
+    for row in pending:
+        payload = json.loads(row["payload_json"])
+        try:
+            ensure_tables()
+            table = _dynamodb().Table(row["table_name"])
+            if row["operation"] == "put_item":
+                table.put_item(Item=payload)
+            elif row["operation"] == "update_item":
+                table.update_item(
+                    Key={"queue_id": payload["queue_id"]},
+                    UpdateExpression="SET #s = :s, reason = :r, decided_at = :d, actor = :a",
+                    ExpressionAttributeNames={"#s": "status"},
+                    ExpressionAttributeValues={
+                        ":s": payload["status"], ":r": payload["reason"],
+                        ":d": payload["decided_at"], ":a": payload["actor"],
+                    },
+                )
+            conn.execute("UPDATE pending_dynamo_writes SET flushed = true WHERE id = ?", [row["id"]])
+            flushed += 1
+        except Exception:
+            still_pending += 1
+    conn.close()
+    return {"status": "ok", "flushed": flushed, "still_pending": still_pending}
+
+
 def ensure_tables() -> None:
     """Create the approval-queue and audit-log tables if they don't exist yet.
     On-demand billing, no infra beyond the two tables the brief asks for."""
@@ -78,7 +143,11 @@ def _audit_table():
 
 def _log_audit(actor: str, source_file: str, finding_id: str, evidence: str,
                proposed_action: str, decision: str, reason: str = "", run_id: str = "provided-files") -> None:
-    _audit_table().put_item(Item={
+    """Append-only audit write. Never raises — if DynamoDB is unreachable the
+    entry is queued locally instead of being lost, and the caller still gets
+    its own result back (the audit trail is a side effect, not the thing the
+    human is waiting on)."""
+    item = {
         "audit_id": str(uuid.uuid4()),
         "timestamp": _now(),
         "actor": actor,
@@ -89,7 +158,11 @@ def _log_audit(actor: str, source_file: str, finding_id: str, evidence: str,
         "decision": decision,
         "reason": reason,
         "run_id": run_id,
-    })
+    }
+    try:
+        _audit_table().put_item(Item=item)
+    except Exception:
+        _queue_locally(AUDIT_TABLE, "put_item", item)
 
 
 def log_mapping_confirmation(actor: str, run_id: str, file_type: str, columns: list,
@@ -212,14 +285,28 @@ def build_monitoring_proposals(run_id: str = "provided-files") -> list[dict]:
 def submit_for_approval(proposal: dict, actor: str = "copilot") -> dict:
     """Idempotent: if this exact queue_id already has a decision, leave it
     alone (re-running QA/monitoring must not wipe a human's prior decision).
-    Only inserts genuinely new proposals."""
-    table = _approval_table()
-    existing = table.get_item(Key={"queue_id": proposal["queue_id"]}).get("Item")
+    Only inserts genuinely new proposals. If DynamoDB itself is unreachable,
+    the proposal is queued locally (never lost) and the result carries a
+    warning instead of a raw exception."""
+    item = {**proposal, "status": STATUS_PENDING, "reason": "", "created_at": _now(), "decided_at": None}
+    try:
+        table = _approval_table()
+        existing = table.get_item(Key={"queue_id": proposal["queue_id"]}).get("Item")
+    except Exception:
+        _queue_locally(APPROVAL_TABLE, "put_item", item)
+        return {"status": "queued_locally", "queue_id": proposal["queue_id"],
+                "warning": "DynamoDB is unavailable right now; this proposal was saved locally and will "
+                           "sync once it recovers."}
     if existing:
         return {"status": "already_queued", "queue_id": proposal["queue_id"], "existing_status": existing["status"]}
 
-    item = {**proposal, "status": STATUS_PENDING, "reason": "", "created_at": _now(), "decided_at": None}
-    table.put_item(Item=item)
+    try:
+        table.put_item(Item=item)
+    except Exception:
+        _queue_locally(APPROVAL_TABLE, "put_item", item)
+        return {"status": "queued_locally", "queue_id": proposal["queue_id"],
+                "warning": "DynamoDB is unavailable right now; this proposal was saved locally and will "
+                           "sync once it recovers."}
     _log_audit(actor, "agentcore/data/provided/*", proposal["queue_id"], proposal["evidence"],
                proposal["proposed_change"], "proposed", run_id=proposal.get("run_id", "provided-files"))
     return {"status": "queued", "queue_id": proposal["queue_id"]}
@@ -230,10 +317,15 @@ def submit_all_proposals(actor: str = "copilot", run_id: str = "provided-files")
     proposal. Safe to call repeatedly — see submit_for_approval."""
     proposals = build_qa_proposals(run_id) + build_monitoring_proposals(run_id)
     results = [submit_for_approval(p, actor) for p in proposals]
+    queued_locally = sum(1 for r in results if r["status"] == "queued_locally")
     return {
-        "status": "ok", "total": len(results),
+        "status": "ok" if queued_locally == 0 else "degraded",
+        "total": len(results),
         "newly_queued": sum(1 for r in results if r["status"] == "queued"),
         "already_queued": sum(1 for r in results if r["status"] == "already_queued"),
+        "queued_locally": queued_locally,
+        "warning": f"{queued_locally} proposal(s) could not reach DynamoDB and were saved locally instead."
+                   if queued_locally else None,
     }
 
 
@@ -253,18 +345,34 @@ def decide(queue_id: str, approve: bool, reason: str, actor: str = "human review
     if not reason or not reason.strip():
         return {"status": "error", "message": "A reason is required to approve or reject."}
 
-    table = _approval_table()
-    item = table.get_item(Key={"queue_id": queue_id}).get("Item")
+    new_status = STATUS_APPROVED if approve else STATUS_REJECTED
+    try:
+        table = _approval_table()
+        item = table.get_item(Key={"queue_id": queue_id}).get("Item")
+    except Exception:
+        _queue_locally(APPROVAL_TABLE, "update_item",
+                        {"queue_id": queue_id, "status": new_status, "reason": reason,
+                         "decided_at": _now(), "actor": actor})
+        return {"status": "queued_locally", "queue_id": queue_id,
+                "warning": "DynamoDB is unavailable right now; this decision was saved locally — it has "
+                           "NOT been lost, and will sync once DynamoDB recovers."}
     if not item:
         return {"status": "error", "message": f"No queue item {queue_id}."}
 
-    new_status = STATUS_APPROVED if approve else STATUS_REJECTED
-    table.update_item(
-        Key={"queue_id": queue_id},
-        UpdateExpression="SET #s = :s, reason = :r, decided_at = :d, actor = :a",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":s": new_status, ":r": reason, ":d": _now(), ":a": actor},
-    )
+    try:
+        table.update_item(
+            Key={"queue_id": queue_id},
+            UpdateExpression="SET #s = :s, reason = :r, decided_at = :d, actor = :a",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": new_status, ":r": reason, ":d": _now(), ":a": actor},
+        )
+    except Exception:
+        _queue_locally(APPROVAL_TABLE, "update_item",
+                        {"queue_id": queue_id, "status": new_status, "reason": reason,
+                         "decided_at": _now(), "actor": actor})
+        return {"status": "queued_locally", "queue_id": queue_id,
+                "warning": "DynamoDB is unavailable right now; this decision was saved locally — it has "
+                           "NOT been lost, and will sync once DynamoDB recovers."}
     _log_audit(actor, "agentcore/data/provided/*", queue_id, item.get("evidence", ""),
                item.get("proposed_change", ""), new_status, reason, run_id=item.get("run_id", "provided-files"))
     return {"status": "ok", "queue_id": queue_id, "new_status": new_status}
@@ -275,6 +383,27 @@ def list_audit_log(run_id: str | None = None) -> list[dict]:
     if run_id:
         items = [i for i in items if i.get("run_id", "provided-files") == run_id]
     return sorted(items, key=lambda i: i["timestamp"], reverse=True)
+
+
+def reset_demo(actor: str = "demo reset") -> dict:
+    """Clear the approval queue and audit log for a clean live demo, and
+    record the reset itself as the one new audit entry — a reset is a
+    governance event too, never a silent wipe."""
+    approval_table = _approval_table()
+    audit_table = _audit_table()
+
+    queue_items = approval_table.scan().get("Items", [])
+    for item in queue_items:
+        approval_table.delete_item(Key={"queue_id": item["queue_id"]})
+
+    audit_items = audit_table.scan().get("Items", [])
+    for item in audit_items:
+        audit_table.delete_item(Key={"audit_id": item["audit_id"]})
+
+    _log_audit(actor, "n/a", "demo-reset", f"Cleared {len(queue_items)} queue item(s) and "
+               f"{len(audit_items)} prior audit entr(y/ies).", "reset demo state", "reset_demo",
+               reason="Demo reset requested.")
+    return {"status": "ok", "cleared_queue_items": len(queue_items), "cleared_audit_entries": len(audit_items)}
 
 
 def list_runs() -> list[dict]:

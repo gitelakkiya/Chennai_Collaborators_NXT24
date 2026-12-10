@@ -14,6 +14,7 @@ don't exist in an arbitrary DSP export. This module runs a smaller, genuinely
 generic QA check set instead (GENERIC_QA_CHECKS below) — labeled "Generic QA
 (canonical fields)" everywhere, never passed off as the 48-item checklist.
 """
+import os
 import uuid
 from datetime import date, datetime, timezone
 
@@ -23,6 +24,50 @@ from specialists import column_mapping, generic_ingestion, mapping_profiles, nor
 
 GENERIC_QA_SOURCE = "Generic QA (canonical fields) — not the client's DV360-specific 48-item checklist"
 
+
+def _resolve_test_fixtures_dir() -> str:
+    """Same bundling pattern as provided_data._resolve_provided_dir — AgentCore
+    Runtime only packages app/agent, so a copy of the demo "second media plan"
+    fixture is bundled at app/agent/data/test_fixtures/ for deployment."""
+    bundled = os.path.join(os.path.dirname(__file__), "..", "data", "test_fixtures")
+    if os.path.isdir(bundled):
+        return bundled
+    return os.path.join(os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "test_fixtures")
+
+
+SECOND_PLAN_FIXTURES_DIR = _resolve_test_fixtures_dir()
+SECOND_PLAN_MP_FILE = "second_media_plan.xlsx"
+SECOND_PLAN_DSP_FILE = "second_dsp_export.csv"
+
+
+def run_demo_second_plan() -> dict:
+    """Run the full generic pipeline end to end against the bundled demo
+    'second media plan' fixture — a different-layout media plan + DSP export
+    than the real client files, used to demonstrate the generic (any-layout)
+    pipeline without requiring a human to upload/confirm a mapping first.
+    Any field below AUTO_ACCEPT_CONFIDENCE is still applied here (there's no
+    human in the loop for this demo entry point) but flagged in the result
+    so the caller can see exactly what was auto-accepted."""
+    mp_path = os.path.join(SECOND_PLAN_FIXTURES_DIR, SECOND_PLAN_MP_FILE)
+    dsp_path = os.path.join(SECOND_PLAN_FIXTURES_DIR, SECOND_PLAN_DSP_FILE)
+    with open(mp_path, "rb") as f:
+        mp_bytes = f.read()
+    with open(dsp_path, "rb") as f:
+        dsp_bytes = f.read()
+
+    run_id = new_run_id("demo-second-plan")
+    create_run(run_id, "demo-second-plan", SECOND_PLAN_MP_FILE, SECOND_PLAN_DSP_FILE)
+
+    mp_ing = ingest_and_map(mp_bytes, SECOND_PLAN_MP_FILE, "media_plan")
+    dsp_ing = ingest_and_map(dsp_bytes, SECOND_PLAN_DSP_FILE, "dsp_export")
+    auto_confirmed = [m["canonical_field"] for m in mp_ing["mapping"] + dsp_ing["mapping"] if m["needs_confirmation"]]
+
+    mp_mapped = column_mapping.apply_mapping(mp_ing["dataframe"], mp_ing["mapping"])
+    dsp_mapped = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_ing["mapping"])
+    result = run_generic_pipeline(run_id, mp_mapped, dsp_mapped)
+    result["auto_confirmed_without_human_review"] = auto_confirmed
+    return result
+
 GENERIC_QA_CHECKS = [
     {"rule_id": 101, "level": "LineItem", "description": "Does the DSP budget match the media plan budget?"},
     {"rule_id": 102, "level": "LineItem", "description": "Do the DSP flight dates match the media plan?"},
@@ -31,6 +76,81 @@ GENERIC_QA_CHECKS = [
     {"rule_id": 105, "level": "LineItem", "description": "Is a creative format set on the DSP line item?"},
     {"rule_id": 106, "level": "LineItem", "description": "Is targeting set on the DSP line item?"},
 ]
+
+AGREED_RULE_SOURCE = "Agreed rule"
+
+# An uploaded checklist's fields refer to our canonical mp/io column names
+# (see _build_canonical_mp/_build_canonical_dsp): media, format, start_date,
+# end_date, planned_budget, net_cpm, currency on the media plan side; budget,
+# flight_start, flight_end, status, spend_to_date, format, targeting,
+# currency on the DSP side.
+_CHECKLIST_DSP_FIELD_MAP = {"planned_budget": "budget", "start_date": "flight_start", "end_date": "flight_end"}
+
+
+def parse_checklist(df: pd.DataFrame) -> list[dict]:
+    """Parse an uploaded QA checklist (rule_id, field, compare_field,
+    check_type, param, severity, description — same shape as the
+    synthetic-demo checklist upload.py already validates) into rule dicts.
+    Rows with an unrecognized check_type are kept but will simply be
+    reported cant_check by _evaluate_checklist_rule, never silently dropped."""
+    rules = []
+    for i, (_, r) in enumerate(df.iterrows()):
+        try:
+            rule_id = int(r["rule_id"])
+        except (ValueError, TypeError):
+            rule_id = i + 1  # provided_qa_findings.rule_id is INTEGER; fall back to position
+        rules.append({
+            "rule_id": rule_id, "field": r["field"],
+            "compare_field": r.get("compare_field") or None,
+            "check_type": r["check_type"], "param": r.get("param") or None,
+            "severity": r.get("severity") or "Medium", "description": r["description"],
+        })
+    return rules
+
+
+def _evaluate_checklist_rule(rule: dict, mp_row: dict, io_row) -> dict:
+    """Apply one agreed-checklist rule to one matched (mp_row, io_row) pair.
+    Same check_type semantics as qa.py's _evaluate_rule, adapted to the
+    generic pipeline's canonical field names."""
+    field = rule["field"]
+    check_type = rule["check_type"]
+    expected = mp_row.get(field)
+    evidence = f"media plan.{field} for {mp_row['mp_row_id']}"
+
+    def result(status, expected_desc, actual, evidence=evidence):
+        return {"rule_id": rule["rule_id"], "level": "LineItem", "description": rule["description"],
+                "status": status, "expected": expected_desc, "actual": actual, "evidence": evidence,
+                "source": AGREED_RULE_SOURCE, "severity": rule["severity"], "fix": None, "unlocked_by": None}
+
+    if check_type == "not_null":
+        ok = expected is not None and str(expected).strip() not in ("", "None", "nan")
+        return result("pass" if ok else "fail", "set", expected)
+
+    if check_type == "positive_number":
+        ok = expected is not None and isinstance(expected, (int, float)) and expected > 0
+        return result("pass" if ok else "fail", "> 0", expected)
+
+    if check_type == "in_set":
+        allowed = set((rule["param"] or "").split("|")) if rule["param"] else set()
+        ok = expected in allowed
+        return result("pass" if ok else "fail", f"one of {sorted(allowed)}", expected)
+
+    if check_type == "date_order":
+        compare_field = rule["compare_field"] or "end_date"
+        other = mp_row.get(compare_field)
+        ok = expected is not None and other is not None and expected <= other
+        return result("pass" if ok else "fail", f"{field} <= {compare_field}", f"{field}={expected}, {compare_field}={other}")
+
+    if check_type == "matches_dsp":
+        if io_row is None:
+            return result("cant_check", expected, None, evidence="No matched DSP line item above the confidence threshold")
+        compare_field = rule["compare_field"] or _CHECKLIST_DSP_FIELD_MAP.get(field, field)
+        actual = io_row.get(compare_field)
+        ok = expected == actual
+        return result("pass" if ok else "fail", expected, actual,
+                      evidence=f"media plan.{field} vs DSP.{compare_field} for {mp_row['mp_row_id']}")
+
+    return result("cant_check", None, None, evidence=f"Unrecognized check_type {check_type!r} in uploaded checklist")
 
 
 def new_run_id(file_type: str) -> str:
@@ -124,8 +244,15 @@ def _build_canonical_mp(df: pd.DataFrame, run_id: str) -> tuple[pd.DataFrame, li
                 "row": i, "issue": "ambiguous_date",
                 "detail": f"Row {i}: date could be DD/MM or MM/DD ({r.get('start_date')!r} / {r.get('end_date')!r}); assumed MM/DD.",
             })
+        if pd.notna(r.get("start_date")) and start_parsed["date"] is None:
+            warnings.append({"row": i, "issue": "unparseable_date", "detail": f"Row {i}: start date {r.get('start_date')!r} could not be parsed."})
+        if pd.notna(r.get("end_date")) and end_parsed["date"] is None:
+            warnings.append({"row": i, "issue": "unparseable_date", "detail": f"Row {i}: end date {r.get('end_date')!r} could not be parsed."})
         if budget_parsed["amount"] is None:
             warnings.append({"row": i, "issue": "unparseable_budget", "detail": f"Row {i}: budget {r.get('budget')!r} could not be parsed."})
+        elif budget_parsed["amount"] < 0:
+            warnings.append({"row": i, "issue": "negative_budget", "detail": f"Row {i}: budget {r.get('budget')!r} parsed as a negative amount."})
+            budget_parsed["amount"] = 0.0
 
         rows.append({
             "mp_row_id": f"{run_id}-row{i + 1}",
@@ -158,6 +285,13 @@ def _build_canonical_dsp(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
                 "row": i, "issue": "ambiguous_date",
                 "detail": f"DSP row {i}: date could be DD/MM or MM/DD; assumed MM/DD.",
             })
+        if pd.notna(r.get("start_date")) and start_parsed["date"] is None:
+            warnings.append({"row": i, "issue": "unparseable_date", "detail": f"DSP row {i}: start date {r.get('start_date')!r} could not be parsed."})
+        if pd.notna(r.get("end_date")) and end_parsed["date"] is None:
+            warnings.append({"row": i, "issue": "unparseable_date", "detail": f"DSP row {i}: end date {r.get('end_date')!r} could not be parsed."})
+        if budget_parsed["amount"] is not None and budget_parsed["amount"] < 0:
+            warnings.append({"row": i, "issue": "negative_budget", "detail": f"DSP row {i}: budget {r.get('budget')!r} parsed as a negative amount."})
+            budget_parsed["amount"] = 0.0
         io_id = r.get("io_id")
         rows.append({
             "Io Id": str(io_id).strip() if io_id is not None and str(io_id).strip() not in ("", "nan") else None,
@@ -173,6 +307,13 @@ def _build_canonical_dsp(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
         })
     out = pd.DataFrame(rows)
     out = out[out["Io Id"].notna()].reset_index(drop=True)
+    dupes = out["Io Id"][out["Io Id"].duplicated()].unique().tolist()
+    if dupes:
+        warnings.append({
+            "row": None, "issue": "duplicate_io_id",
+            "detail": f"Duplicate Insertion Order ID(s) in DSP export: {', '.join(dupes)}; only the first occurrence of each was used.",
+        })
+        out = out.drop_duplicates(subset="Io Id", keep="first").reset_index(drop=True)
     return out, warnings
 
 
@@ -248,13 +389,19 @@ def _evaluate_generic_checklist(mp_row: dict, io_row) -> list[dict]:
     return findings
 
 
-def run_generic_pipeline(run_id: str, mp_df_mapped: pd.DataFrame, dsp_df_mapped: pd.DataFrame) -> dict:
+def run_generic_pipeline(run_id: str, mp_df_mapped: pd.DataFrame, dsp_df_mapped: pd.DataFrame,
+                          checklist_df: pd.DataFrame | None = None) -> dict:
     """Entry point once both files' mappings are confirmed: build canonical
     dataframes, match MP<->DSP (reusing provided_data's matcher unmodified,
-    since the internal column names line up), run the generic QA checks,
-    pacing (sourced from this DSP export's own spend_to_date, since a generic
-    file set has no separate pacing doc), and SYNTHETIC anomaly detection —
-    then fill the approval queue, all tagged with run_id.
+    since the internal column names line up), run QA checks, pacing (sourced
+    from this DSP export's own spend_to_date, since a generic file set has no
+    separate pacing doc), and SYNTHETIC anomaly detection — then fill the
+    approval queue, all tagged with run_id.
+
+    checklist_df: an optional uploaded QA checklist (same shape as the
+    synthetic-demo checklist upload). When provided, its rules are applied
+    instead of GENERIC_QA_CHECKS, labeled "Agreed rule" — the generic check
+    set is only ever a fallback for when no checklist was supplied.
     """
     from db import get_conn, init_schema
     from specialists import pacing_engine, provided_data, real_governance, synthetic_monitoring
@@ -265,6 +412,9 @@ def run_generic_pipeline(run_id: str, mp_df_mapped: pd.DataFrame, dsp_df_mapped:
 
     match_df = provided_data.match_media_plan_to_dsp(mp_df, io_df)
 
+    checklist_rules = parse_checklist(checklist_df) if checklist_df is not None and not checklist_df.empty else None
+    rule_source = AGREED_RULE_SOURCE if checklist_rules else GENERIC_QA_SOURCE
+
     all_findings = []
     for _, match in match_df.iterrows():
         mp_row = mp_df[mp_df["mp_row_id"] == match["mp_row_id"]].iloc[0].to_dict()
@@ -274,7 +424,10 @@ def run_generic_pipeline(run_id: str, mp_df_mapped: pd.DataFrame, dsp_df_mapped:
             io_row = None
         else:
             io_row = io_df[io_df["Io Id"] == match["io_id"]].iloc[0].to_dict()
-        findings = _evaluate_generic_checklist(mp_row, io_row)
+        if checklist_rules:
+            findings = [_evaluate_checklist_rule(r, mp_row, io_row) for r in checklist_rules]
+        else:
+            findings = _evaluate_generic_checklist(mp_row, io_row)
         for f in findings:
             f["mp_row_id"] = match["mp_row_id"]
             f["io_id"] = match["io_id"]
@@ -334,4 +487,6 @@ def run_generic_pipeline(run_id: str, mp_df_mapped: pd.DataFrame, dsp_df_mapped:
         "monitoring_findings": len(monitoring_result["findings"]),
         "approval_queue": queue_result,
         "warnings": mp_warnings + dsp_warnings,
+        "rule_source": rule_source,
+        "rules_applied": len(checklist_rules) if checklist_rules else len(GENERIC_QA_CHECKS),
     }
