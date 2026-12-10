@@ -100,3 +100,64 @@ def test_every_tab_renders_with_sample_data_no_exception(patched_file_uploader):
     generate_button.click()
     at.run(timeout=60)
     assert not at.exception, f"After generating sandbox sample data: {[e.value for e in at.exception]}"
+
+
+def test_home_cards_guided_demo_queue_and_copilot_quick_prompts(patched_file_uploader):
+    """Exercises the new UI-polish surface end to end: Home tab nav-hint
+    buttons, the sidebar's Guided Demo toggle + "Load demo data" (which runs
+    both agents without any file upload), approving/rejecting an item in
+    the Approval Queue cards, and a Copilot quick-prompt chip."""
+    at = AppTest.from_file(APP_PATH)
+    at.run(timeout=60)
+    assert not at.exception
+
+    # Home tab: "Open ... ->" buttons set a nav hint and must not crash.
+    _find_button(at, "Open Pre-launch QA").click()
+    at.run(timeout=60)
+    assert not at.exception, f"After clicking Home's QA nav button: {[e.value for e in at.exception]}"
+    _find_button(at, "Open Pacing & Monitoring").click()
+    at.run(timeout=60)
+    assert not at.exception, f"After clicking Home's Pacing nav button: {[e.value for e in at.exception]}"
+
+    # Guided demo: toggle on, then "Load demo data" (QA full review + the
+    # sample pacing/monitoring data), then step through Next/Previous.
+    at.toggle(key="guided_demo_toggle").set_value(True)
+    at.run(timeout=60)
+    assert not at.exception, f"After enabling guided demo: {[e.value for e in at.exception]}"
+
+    _find_button(at, "Load demo data").click()
+    at.run(timeout=60)
+    assert not at.exception, f"After Load demo data: {[e.value for e in at.exception]}"
+
+    for _ in range(6):
+        next_buttons = [b for b in at.button if b.label == "Next ▶" and not b.disabled]
+        if not next_buttons:
+            break
+        next_buttons[0].click()
+        at.run(timeout=60)
+        assert not at.exception, f"After guided-demo Next: {[e.value for e in at.exception]}"
+
+    # Approval Queue: approve one pending item and reject another, each with
+    # a mandatory reason, via the card's text input + button.
+    for decision_label, approve in (("✅ Approve", True), ("❌ Reject", False)):
+        decide_buttons = [b for b in at.button if b.label == decision_label]
+        if not decide_buttons:
+            continue
+        button = decide_buttons[0]
+        reason_key = button.key.replace("approve-", "reason-").replace("reject-", "reason-")
+        matching_inputs = [ti for ti in at.text_input if ti.key == reason_key]
+        if matching_inputs:
+            matching_inputs[0].set_value("Verified in the demo — approving/rejecting for the walkthrough.")
+            at.run(timeout=60)
+        button = [b for b in at.button if b.key == button.key][0]
+        if not button.disabled:
+            button.click()
+            at.run(timeout=60)
+            assert not at.exception, f"After {decision_label}: {[e.value for e in at.exception]}"
+
+    # Copilot quick prompts: clicking a chip queues it as the next prompt.
+    quick_prompt_buttons = [b for b in at.button if b.label == "What needs my approval?"]
+    assert quick_prompt_buttons, "Expected a 'What needs my approval?' quick-prompt chip in the Copilot tab"
+    quick_prompt_buttons[0].click()
+    at.run(timeout=60)
+    assert not at.exception, f"After clicking a Copilot quick prompt: {[e.value for e in at.exception]}"

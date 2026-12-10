@@ -1,5 +1,7 @@
 import sys
 import os
+import io
+import datetime
 from datetime import date, timedelta
 
 AGENT_DIR = os.path.join(os.path.dirname(__file__), "..", "app", "agent")
@@ -30,23 +32,62 @@ ERROR_COLOR_MAP = {
 STATUS_GOOD = "#0aac23"
 STATUS_WARNING = "#fbb315"
 STATUS_CRITICAL = "#dc3c3d"
+STATUS_GREY = "#8A94A6"
+NXT24_PURPLE = "#6C6FD8"
+NXT24_CYAN = "#4FC3E8"
 
-# Consistent severity -> color everywhere a severity/status shows up (QA fail
-# cards, approval-queue risk tiers, pacing/governance status badges).
-SEVERITY_COLOR = {
-    "high": STATUS_CRITICAL, "critical": STATUS_CRITICAL, "senior approval required": STATUS_CRITICAL,
-    "medium": STATUS_WARNING, "standard": STATUS_WARNING, "caution — underpacing": STATUS_WARNING,
-    "low": STATUS_GOOD, "info": STATUS_GOOD, "on pace": STATUS_GOOD,
-    "underdelivering": STATUS_CRITICAL, "pending": STATUS_WARNING, "approved": STATUS_GOOD,
-    "rejected": STATUS_CRITICAL,
-    # Agency pacing agent statuses (specialists/agency_pacing.py)
-    "overpacing": STATUS_CRITICAL, "underpacing": STATUS_WARNING, "on track": STATUS_GOOD,
-    "flight ended": STATUS_GOOD, "not started": STATUS_GOOD, "live": STATUS_GOOD,
-}
+# One place every status/severity label everywhere (tables, cards, chips,
+# queue) is classified into red/amber/green/grey — keyword-based so it
+# covers every exact string QA/pacing/monitoring/governance happen to use
+# (e.g. "Can't check - pacing undefined", "Caution — underpacing") without
+# needing an ever-growing exact-match dict.
+_RED_KEYWORDS = ("fail", "overpacing", "underpacing", "high", "critical",
+                 "senior approval", "rejected", "underdelivering")
+_AMBER_KEYWORDS = ("caution", "warning", "medium", "pending", "standard")
+_GREEN_KEYWORDS = ("pass", "on track", "on pace", "low", "approved", "good", "live")
+_GREY_KEYWORDS = ("can't check", "cant check", "not started", "flight ended",
+                   "data gap", "no run", "not run", "n/a", "none")
 
 
 def severity_color(label: str) -> str:
-    return SEVERITY_COLOR.get(str(label).lower(), STATUS_WARNING)
+    """Red / amber / green / grey for any status or severity label used
+    anywhere in the app — the single source of truth behind every status
+    chip, badge, and coloured table cell."""
+    l = str(label).lower()
+    if any(k in l for k in _RED_KEYWORDS):
+        return STATUS_CRITICAL
+    if any(k in l for k in _AMBER_KEYWORDS):
+        return STATUS_WARNING
+    if any(k in l for k in _GREEN_KEYWORDS):
+        return STATUS_GOOD
+    if any(k in l for k in _GREY_KEYWORDS):
+        return STATUS_GREY
+    return STATUS_GREY
+
+
+def status_chip(label: str, icon: str = "●") -> str:
+    """A small coloured, rounded badge for a status/severity label —
+    renders via st.markdown(..., unsafe_allow_html=True)."""
+    color = severity_color(label)
+    text_color = "#0B1F33" if color in (STATUS_WARNING, STATUS_GOOD) else "#FFFFFF"
+    prefix = f"{icon} " if icon else ""
+    return (f"<span style='background:{color};color:{text_color};padding:2px 10px;"
+            f"border-radius:10px;font-weight:600;font-size:0.82em;white-space:nowrap'>"
+            f"{prefix}{label}</span>")
+
+
+def tag_chip(label: str) -> str:
+    """A small outlined tag (not a status) — used for "Agreed rule" /
+    "Copilot-suggested" rule-source labels."""
+    return (f"<span style='border:1px solid {NXT24_PURPLE};color:{NXT24_PURPLE};padding:1px 8px;"
+            f"border-radius:10px;font-size:0.78em;white-space:nowrap'>{label}</span>")
+
+
+def term_tip(label: str, tip: str) -> str:
+    """An inline technical term with a native browser tooltip (no JS) —
+    for jargon like "pacing ratio" or "z-score" shown inline in captions."""
+    return (f"<span title=\"{tip}\" style='text-decoration:underline dotted;"
+            f"cursor:help'>{label}</span>")
 
 
 st.set_page_config(page_title="Campaign QA & Monitoring Copilot", layout="wide")
@@ -56,6 +97,9 @@ st.set_page_config(page_title="Campaign QA & Monitoring Copilot", layout="wide")
 st.markdown(
     """
     <style>
+    html, body, [class*="st-"] {
+        font-size: 15px;
+    }
     div[data-baseweb="tab-list"] {
         gap: 6px;
         flex-wrap: wrap;
@@ -199,6 +243,118 @@ def _rule_set_label(run_id: str) -> str:
     return "Mixed"
 
 
+def _sheets_to_excel_bytes(sheets: dict) -> bytes:
+    """{sheet_name: DataFrame} -> an in-memory .xlsx file's bytes, for a
+    "download as Excel" button — each DataFrame becomes its own sheet,
+    truncated to Excel's 31-character sheet-name limit."""
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for name, df in sheets.items():
+            (df if isinstance(df, pd.DataFrame) else pd.DataFrame(df)).to_excel(
+                writer, sheet_name=name[:31], index=False)
+    return buf.getvalue()
+
+
+def _mark_last_run() -> None:
+    st.session_state["last_run_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _compute_pacing_and_monitoring(setup_canonical, spend_canonical, as_of, manual_rows, tracker_df, incidents_df) -> dict:
+    """The deterministic pacing + monitoring computation (no LLM anywhere in
+    here) — shared by the Pacing & Monitoring tab's own "Run" button and the
+    sidebar's Guided Demo "Load demo data" button, so both go through the
+    exact same formulas/detectors on whatever canonical (setup, spend)
+    DataFrames they're given."""
+    result = agency_pacing.compute_pacing_table(
+        setup_canonical, spend_canonical, as_of=as_of, manual_rows=manual_rows)
+    result["unplanned"] = agency_pacing.detect_unplanned_spend(
+        setup_canonical, spend_canonical, manual_rows=manual_rows)
+    result["market_summary"] = agency_pacing.compute_market_summary(result["rows"])
+    result["recommendations"] = agency_pacing.build_recommendations(result["rows"])
+    result["anomalies"] = (agency_pacing.detect_spend_anomalies(spend_canonical)
+                            if spend_canonical is not None else [])
+    result["tracker_validation"] = (
+        agency_pacing.validate_against_tracker(tracker_df, result["rows"])
+        if tracker_df is not None else None)
+
+    setup_rows_for_monitoring = agency_pacing.merge_manual_rows(
+        agency_pacing.normalize_setup(setup_canonical), manual_rows or [])
+    incidents = (monitoring_agent.detect_monitoring_anomalies(
+                    setup_rows_for_monitoring, spend_canonical, as_of)
+                 if spend_canonical is not None else [])
+    incidents += monitoring_agent.build_underdelivery_incidents(result["rows"])
+    severity_rank = {"High": 0, "Medium": 1, "Low": 2}
+    incidents.sort(key=lambda i: (severity_rank.get(i["severity"], 3), -i["money_at_risk"]))
+    result["incidents"] = incidents
+    result["monitoring_recommendations"] = monitoring_agent.build_monitoring_recommendations(incidents)
+    result["labels_evaluation"] = (
+        monitoring_agent.evaluate_against_labels(incidents, incidents_df)
+        if incidents_df is not None else {"status": "no_labels", "by_type": {}, "missed": [], "false_positives": []})
+    return result
+
+
+def _sample_demo_pacing_data():
+    """A small, self-contained Setup + Spend (+ Labels) sample — performance
+    columns and a labelled incident included — used only by the sidebar's
+    Guided Demo "Load demo data" button, so the Pacing & Monitoring tab has
+    something to show without requiring a file upload first."""
+    setup = pd.DataFrame([{
+        "account": "Acme Holiday Push", "start_date": date(2026, 1, 1), "end_date": date(2026, 1, 31),
+        "total_budget": 3100.0, "platform": "DV360", "market": "SE",
+    }])
+    spend_rows = [
+        {"day": date(2026, 1, d), "account": "Acme Holiday Push", "cost": 100.0, "platform": "DV360",
+         "impressions": 10000, "clicks": 100, "conversions": 10}
+        for d in range(1, 8)
+    ]
+    spend_rows += [
+        {"day": date(2026, 1, d), "account": "Acme Holiday Push", "cost": 400.0, "platform": "DV360",
+         "impressions": 10000, "clicks": 100, "conversions": 10}
+        for d in (8, 9)
+    ]
+    spend = pd.DataFrame(spend_rows)
+    incidents_labels = pd.DataFrame([
+        {"account": "Acme Holiday Push", "date": date(2026, 1, 8), "anomaly_type": "spend_spike", "platform": "DV360"},
+        {"account": "Acme Holiday Push", "date": date(2026, 1, 9), "anomaly_type": "spend_spike", "platform": "DV360"},
+    ])
+    return setup, spend, incidents_labels, date(2026, 1, 20)
+
+
+def _empty_panel(icon: str, title: str, next_action: str) -> None:
+    """A friendly empty-state panel: an icon, a plain-language headline, and
+    the concrete next action to take — used instead of a bare st.info()
+    wherever a tab has nothing to show yet."""
+    with st.container(border=True):
+        st.markdown(f"#### {icon} {title}")
+        st.caption(next_action)
+
+
+def _guided_demo_banner(this_tab_label: str) -> None:
+    """Shown at the top of a tab's content when Guided Demo is on: which
+    step of the walkthrough we're on, what to do, and Prev/Next controls.
+    Streamlit's tabs widget can't be switched programmatically, so "Next"
+    advances the step and points at the tab to click rather than pretending
+    to jump there."""
+    if not st.session_state.get("guided_demo_on"):
+        return
+    n_steps = len(GUIDED_DEMO_STEPS)
+    step = max(0, min(st.session_state.get("guided_demo_step", 0), n_steps - 1))
+    target_tab, instruction = GUIDED_DEMO_STEPS[step]
+    with st.container(border=True):
+        st.progress((step + 1) / n_steps)
+        st.markdown(f"**🧭 Guided demo — Step {step + 1}/{n_steps}: {target_tab}**")
+        st.caption(instruction)
+        if target_tab != this_tab_label:
+            st.info(f"👉 Click the **{target_tab}** tab above to continue this step.")
+        gc1, gc2, _gc3 = st.columns([1, 1, 4])
+        if gc1.button("◀ Previous", key=f"guided-prev-{this_tab_label}", disabled=step == 0):
+            st.session_state["guided_demo_step"] = step - 1
+            st.rerun()
+        if gc2.button("Next ▶", key=f"guided-next-{this_tab_label}", disabled=step == n_steps - 1):
+            st.session_state["guided_demo_step"] = step + 1
+            st.rerun()
+
+
 def render_banner() -> None:
     """Persistent context strip shown above every tab: which run is active,
     which rule set it used, which execution path last served a Copilot
@@ -211,7 +367,7 @@ def render_banner() -> None:
     with st.container(border=True):
         b1, b2, b3, b4 = st.columns(4)
         b1.markdown(f"**Active run**\n\n{run_id}")
-        b2.markdown(f"**Rule set used**\n\n{rule_set}")
+        b2.markdown(f"**Rule set used**\n\n{tag_chip(rule_set)}", unsafe_allow_html=True)
         b3.markdown(f"**Copilot execution path**\n\n{exec_path}")
         b4.markdown(
             "**Data**\n\nPre-launch QA & pacing = **real**. "
@@ -220,8 +376,43 @@ def render_banner() -> None:
 
 
 st.title("Campaign QA & Monitoring Copilot")
+st.caption("Two agents. One control room. Humans approve every change.")
 
 with st.sidebar:
+    st.markdown("### 🧭 Campaign QA & Monitoring Copilot")
+    st.caption("NXT24 N11 — Pre-launch QA + Pacing & Monitoring, one control room.")
+    st.divider()
+
+    st.header("Guided demo")
+    st.session_state["guided_demo_on"] = st.toggle(
+        "Guided demo", value=st.session_state.get("guided_demo_on", False), key="guided_demo_toggle",
+        help="Step-by-step walkthrough: Home → Pre-launch QA → Pacing & Monitoring → "
+             "Approval Queue → Audit Log → Evaluation.")
+    if st.session_state["guided_demo_on"]:
+        st.session_state.setdefault("guided_demo_step", 0)
+        if st.button("📦 Load demo data", type="primary"):
+            qa_outcome = _run_safely(real_governance.run_full_review,
+                                      friendly="Could not load the bundled QA demo data.")
+            demo_setup, demo_spend, demo_labels, demo_as_of = _sample_demo_pacing_data()
+            pacing_outcome = _run_safely(
+                _compute_pacing_and_monitoring, demo_setup, demo_spend, demo_as_of, [], None, demo_labels,
+                friendly="Could not load the sample pacing & monitoring demo data.")
+            if pacing_outcome is not None:
+                st.session_state["pacing_agent_result"] = pacing_outcome
+                _run_safely(pacing_monitoring_store.save_input, "pacing-agent", demo_setup, demo_spend,
+                            demo_as_of, [], friendly="Could not save the demo run for Copilot/orchestrator tools.")
+                _run_safely(pacing_monitoring_store.save_output, "pacing-agent", "pacing", pacing_outcome,
+                            friendly="Could not save demo pacing output for Copilot/orchestrator tools.")
+                _run_safely(pacing_monitoring_store.save_output, "pacing-agent", "incidents",
+                            pacing_outcome["incidents"],
+                            friendly="Could not save demo monitoring output for Copilot/orchestrator tools.")
+            if qa_outcome is not None and pacing_outcome is not None:
+                st.session_state["last_execution_path"] = "local tools (direct, deterministic pipeline) — demo data"
+                _mark_last_run()
+                st.success("Demo data loaded — QA findings, pacing, and monitoring incidents are ready below.")
+                st.rerun()
+    st.divider()
+
     st.header("Active run")
     st.caption("Every upload creates its own run; pick which one the tabs show.")
     try:
@@ -234,6 +425,12 @@ with st.sidebar:
     st.session_state["active_run_id"] = st.selectbox(
         "Run", _run_ids, index=_default_idx,
         format_func=lambda rid: rid if rid != "provided-files" else "provided-files (real client files)",
+    )
+    st.caption(f"Active QA run: **{st.session_state['active_run_id']}**")
+    _active_pacing = st.session_state.get("pacing_agent_result")
+    st.caption(
+        f"Active pacing run: **{len(_active_pacing['rows'])} campaign(s)**, as of {_active_pacing['as_of']}"
+        if _active_pacing else "Active pacing run: **none yet**"
     )
 
     st.divider()
@@ -260,6 +457,9 @@ with st.sidebar:
             result = _run_safely(real_governance.reset_demo, friendly="Could not reset the demo state.")
             st.session_state["confirm_reset_demo"] = False
             if result is not None:
+                st.session_state.pop("pacing_agent_result", None)
+                st.session_state.pop("generic_run_result", None)
+                st.session_state["guided_demo_step"] = 0
                 st.success(f"Reset complete — cleared {result['cleared_queue_items']} queue item(s) "
                            f"and {result['cleared_audit_entries']} audit entr(y/ies).")
                 st.rerun()
@@ -273,6 +473,7 @@ with st.sidebar:
 
 render_banner()
 
+TAB_HOME = "🏠 Home"
 TAB_UPLOAD = "Upload & Mapping"
 TAB_DATA_HEALTH = "Data Health"
 TAB_QA = "Pre-launch QA"
@@ -283,14 +484,151 @@ TAB_EVAL = "Evaluation"
 TAB_CHAT = "Copilot"
 TAB_SANDBOX = "Sandbox (synthetic)"
 
-tabs = [TAB_UPLOAD, TAB_DATA_HEALTH, TAB_QA, TAB_MONITOR, TAB_QUEUE, TAB_AUDIT, TAB_EVAL, TAB_CHAT, TAB_SANDBOX]
+GUIDED_DEMO_STEPS = [
+    (TAB_HOME, "Start here — two agents, one control room. Click **Load demo data** in the sidebar first."),
+    (TAB_QA, "Review the pre-launch QA fails — each one shows expected vs. actual and the evidence."),
+    (TAB_MONITOR, "Check the Pacing & Monitoring incidents — spend spikes, underdelivery, tracking failures."),
+    (TAB_QUEUE, "Approve one item and reject one item — both need a reason."),
+    (TAB_AUDIT, "See every proposal and decision written to the audit log."),
+    (TAB_EVAL, "See precision/recall of the monitoring detectors vs. the labelled answer key."),
+]
+
+
+def _global_kpi_strip() -> None:
+    """QA issues, monitoring incidents, items awaiting approval, money at
+    risk, and when the agents last ran — one consistent strip, shown below
+    the banner on every tab (the Pacing & Monitoring tab's own, more
+    detailed strip stays as-is; these are the cross-agent totals)."""
+    run_id = st.session_state.get("active_run_id", "provided-files")
+    conn = get_conn()
+    try:
+        qa_fail_count = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM provided_qa_findings WHERE run_id = ? AND status = 'fail'", [run_id]
+        ).fetchdf().iloc[0]["n"])
+    except Exception:
+        qa_fail_count = 0
+    conn.close()
+
+    pacing_result = st.session_state.get("pacing_agent_result")
+    incidents = pacing_result.get("incidents", []) if pacing_result else []
+    high = sum(1 for i in incidents if i["severity"] == "High")
+    medium = sum(1 for i in incidents if i["severity"] == "Medium")
+    low = sum(1 for i in incidents if i["severity"] == "Low")
+    money_at_risk = sum(i.get("money_at_risk") or 0 for i in incidents)
+
+    try:
+        # QA proposals are queued under the active run; pacing/monitoring
+        # proposals are always queued under the fixed "pacing-agent" run id
+        # (see real_governance.submit_pacing_proposals/submit_monitoring_agent_proposals)
+        # — both need checking for a true cross-agent total.
+        awaiting = sum(
+            1 for i in real_governance.list_queue(run_id=run_id) + real_governance.list_queue(run_id="pacing-agent")
+            if i["status"] == real_governance.STATUS_PENDING
+        )
+    except Exception:
+        awaiting = 0
+
+    last_run = st.session_state.get("last_run_at", "Not run yet this session")
+
+    with st.container(border=True):
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("QA issues", qa_fail_count)
+        k2.metric("Monitoring incidents (H/M/L)", f"{high}/{medium}/{low}")
+        k3.metric("Awaiting approval", awaiting)
+        k4.metric("Money at risk", f"{money_at_risk:,.0f}")
+        k5.metric("Last run", last_run)
+
+
+_global_kpi_strip()
+
+tabs = [TAB_HOME, TAB_UPLOAD, TAB_DATA_HEALTH, TAB_QA, TAB_MONITOR, TAB_QUEUE, TAB_AUDIT, TAB_EVAL, TAB_CHAT, TAB_SANDBOX]
 _tab_objs = st.tabs(tabs)
 _tab_map = dict(zip(tabs, _tab_objs))
+
+# =============================================================================
+# 0. Home
+# =============================================================================
+with _tab_map[TAB_HOME]:
+    _guided_demo_banner(TAB_HOME)
+    st.header("Campaign QA & Monitoring Copilot")
+    st.caption("Two agents. One control room. Humans approve every change.")
+
+    _home_run_id = st.session_state.get("active_run_id", "provided-files")
+    conn = get_conn()
+    try:
+        _home_qa_fails = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM provided_qa_findings WHERE run_id = ? AND status = 'fail'", [_home_run_id]
+        ).fetchdf().iloc[0]["n"])
+    except Exception:
+        _home_qa_fails = 0
+    conn.close()
+    try:
+        _home_qa_queue = real_governance.list_queue(run_id=_home_run_id)
+        _home_qa_awaiting = sum(1 for i in _home_qa_queue if i["source"] == "QA"
+                                 and i["status"] == real_governance.STATUS_PENDING)
+    except Exception:
+        _home_qa_awaiting = 0
+
+    _home_pacing_result = st.session_state.get("pacing_agent_result")
+    _home_incidents = _home_pacing_result.get("incidents", []) if _home_pacing_result else []
+    try:
+        _home_mon_queue = real_governance.list_queue(run_id="pacing-agent")
+        _home_mon_awaiting = sum(1 for i in _home_mon_queue if i["status"] == real_governance.STATUS_PENDING)
+    except Exception:
+        _home_mon_awaiting = 0
+
+    hc1, hc2 = st.columns(2)
+    with hc1:
+        with st.container(border=True):
+            st.subheader("🔎 Pre-launch QA Agent")
+            st.caption("Checks the media plan vs. DSP setup against 48 agreed rules.")
+            hm1, hm2, hm3 = st.columns(3)
+            hm1.metric("Issues found", _home_qa_fails)
+            hm2.metric("Awaiting approval", _home_qa_awaiting)
+            hm3.metric("Last run", st.session_state.get("last_run_at", "—"))
+            if st.button("Open Pre-launch QA →", key="home-to-qa", type="primary"):
+                st.session_state["nav_hint"] = TAB_QA
+                st.rerun()
+    with hc2:
+        with st.container(border=True):
+            st.subheader("📈 Pacing & Monitoring Agent")
+            st.caption("Pacing, spend spikes, underdelivery, tracking failures, CPA/CTR anomalies.")
+            hm4, hm5, hm6 = st.columns(3)
+            hm4.metric("Issues found", len(_home_incidents))
+            hm5.metric("Awaiting approval", _home_mon_awaiting)
+            hm6.metric("Last run", str(_home_pacing_result["as_of"]) if _home_pacing_result else "—")
+            if st.button("Open Pacing & Monitoring →", key="home-to-monitor", type="primary"):
+                st.session_state["nav_hint"] = TAB_MONITOR
+                st.rerun()
+
+    if st.session_state.get("nav_hint"):
+        nh1, nh2 = st.columns([5, 1])
+        nh1.info(f"👉 Click the **{st.session_state['nav_hint']}** tab above to continue.")
+        if nh2.button("Dismiss"):
+            st.session_state["nav_hint"] = None
+            st.rerun()
+
+    st.divider()
+    st.subheader("How it works")
+    s1, s2, s3, s4 = st.columns(4)
+    s1.markdown("**1. Upload**\n\nMedia plan, DSP export, pacing workbook — or use the bundled demo files.")
+    s2.markdown("**2. Agent checks**\n\nDeterministic rules + formulas + detectors; the AI only explains.")
+    s3.markdown("**3. Human approves**\n\nEvery proposed change needs an Approve/Reject and a reason.")
+    s4.markdown("**4. Audit log**\n\nEvery proposal and every decision is recorded, filterable, exportable.")
+
+    st.divider()
+    with st.container(border=True):
+        st.markdown("🛡️ **Responsible AI**")
+        st.caption(
+            "Rules and formulas decide — the AI only explains and phrases recommendations. "
+            "Nothing changes without a human approval. Every decision is logged."
+        )
 
 # =============================================================================
 # 1. Upload & Mapping — the one flow's entry point
 # =============================================================================
 with _tab_map[TAB_UPLOAD]:
+    _guided_demo_banner(TAB_UPLOAD)
     with st.expander("ℹ️ How it works", expanded=not has_real_data()):
         st.markdown(
             "**Two workflows, one agent, one human checkpoint:**\n\n"
@@ -588,13 +926,20 @@ with _tab_map[TAB_UPLOAD]:
                     result = generic_pipeline.run_generic_pipeline(run_id, mp_mapped_df, dsp_mapped_df)
                     return run_id, result
 
-                with st.spinner("Matching lines, running QA/pacing/monitoring, filling the approval queue..."):
+                with st.status("Running QA & monitoring...", expanded=True) as _status:
+                    st.write("Detecting formats…")
+                    st.write("Matching media plan lines to DSP records…")
+                    st.write("Running the 48-rule checklist / pacing / monitoring…")
                     outcome = _run_safely(_run_pipeline, friendly="Could not run QA & monitoring on these files.")
+                    st.write("Building the report and filling the approval queue…")
+                    _status.update(label="Done" if outcome is not None else "Failed",
+                                    state="complete" if outcome is not None else "error")
                 if outcome is not None:
                     run_id, result = outcome
                     st.session_state["generic_run_result"] = result
                     st.session_state["active_run_id"] = run_id
                     st.session_state["last_execution_path"] = "local tools (direct, deterministic pipeline)"
+                    _mark_last_run()
                     st.rerun()
     elif mp_ing is None or dsp_ing is None:
         st.info("Reading the media plan and DSP export...")
@@ -641,9 +986,13 @@ with _tab_map[TAB_DATA_HEALTH]:
 # 3. Pre-launch QA (real data)
 # =============================================================================
 with _tab_map[TAB_QA]:
+    _guided_demo_banner(TAB_QA)
     _run_id = st.session_state.get("active_run_id", "provided-files")
     if not has_real_data():
-        st.info("No run yet — go to **Upload & Mapping** and click \"Run full review\" (or upload a new plan).")
+        _empty_panel("📋", "No QA run yet.",
+                     "Go to **Upload & Mapping** and click \"Run QA & monitoring\" (or use the bundled files "
+                     "with no upload needed), or turn on **Guided demo** in the sidebar and click "
+                     "\"Load demo data\".")
     else:
         conn = get_conn()
         matches = conn.execute(
@@ -692,10 +1041,9 @@ with _tab_map[TAB_QA]:
             for rule_id in rule_order:
                 group = fails[fails["rule_id"] == rule_id].sort_values("mp_row_id")
                 first = group.iloc[0]
-                color = severity_color(first["severity"])
                 with st.container(border=True):
                     st.markdown(
-                        f"<span style='color:{color}'>● {first['severity'].upper()}</span> "
+                        f"{status_chip(first['severity'].upper())} "
                         f"**Rule {rule_id} ({first['level']})** — {first['description']} "
                         f"· affects {len(group)} line(s)",
                         unsafe_allow_html=True,
@@ -768,10 +1116,30 @@ with _tab_map[TAB_QA]:
             use_container_width=True,
         )
 
+        st.divider()
+        st.subheader("⬇️ Download this report")
+        _qa_dl1, _qa_dl2 = st.columns(2)
+        _qa_excel_bytes = _run_safely(
+            _sheets_to_excel_bytes,
+            {"Fails": fails, "Data Gaps": gap_groups, "Passes": passes, "Match Table": matches},
+            friendly="Could not build the Excel report.",
+        )
+        if _qa_excel_bytes is not None:
+            _qa_dl1.download_button(
+                "⬇️ Excel report (Fails / Data Gaps / Passes / Match Table)", _qa_excel_bytes,
+                file_name=f"qa_report_{_run_id}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        _qa_dl2.download_button(
+            "⬇️ Findings CSV", findings.to_csv(index=False),
+            file_name=f"qa_findings_{_run_id}.csv", mime="text/csv",
+        )
+
 # =============================================================================
 # 4. Pacing & Monitoring (real pacing + SYNTHETIC anomaly detection)
 # =============================================================================
 with _tab_map[TAB_MONITOR]:
+    _guided_demo_banner(TAB_MONITOR)
     st.caption(
         "An autonomous pacing agent, independent of the QA tab above — its own upload, its "
         "own deterministic formula (no LLM in any calculation), its own recommendations. "
@@ -894,39 +1262,21 @@ with _tab_map[TAB_MONITOR]:
     can_run = setup_canonical is not None or manual_valid
     run_clicked = st.button("▶️ Run pacing & monitoring", type="primary", disabled=not can_run)
     if not can_run:
-        st.info("Upload a Setup sheet or add at least one valid manual campaign above to run the pacing agent.")
+        _empty_panel("📭", "No campaigns to run yet.",
+                     "Upload a pacing workbook above, add at least one valid campaign manually, or turn on "
+                     "**Guided demo** in the sidebar and click \"Load demo data\".")
 
     if run_clicked:
-        def _run_agent():
-            result = agency_pacing.compute_pacing_table(
-                setup_canonical, spend_canonical, as_of=pacing_as_of, manual_rows=manual_valid)
-            result["unplanned"] = agency_pacing.detect_unplanned_spend(
-                setup_canonical, spend_canonical, manual_rows=manual_valid)
-            result["market_summary"] = agency_pacing.compute_market_summary(result["rows"])
-            result["recommendations"] = agency_pacing.build_recommendations(result["rows"])
-            result["anomalies"] = (agency_pacing.detect_spend_anomalies(spend_canonical)
-                                    if spend_canonical is not None else [])
-            result["tracker_validation"] = (
-                agency_pacing.validate_against_tracker(tracker_df, result["rows"])
-                if tracker_df is not None else None)
-
-            setup_rows_for_monitoring = agency_pacing.merge_manual_rows(
-                agency_pacing.normalize_setup(setup_canonical), manual_valid or [])
-            incidents = (monitoring_agent.detect_monitoring_anomalies(
-                            setup_rows_for_monitoring, spend_canonical, pacing_as_of)
-                         if spend_canonical is not None else [])
-            incidents += monitoring_agent.build_underdelivery_incidents(result["rows"])
-            severity_rank = {"High": 0, "Medium": 1, "Low": 2}
-            incidents.sort(key=lambda i: (severity_rank.get(i["severity"], 3), -i["money_at_risk"]))
-            result["incidents"] = incidents
-            result["monitoring_recommendations"] = monitoring_agent.build_monitoring_recommendations(incidents)
-            result["labels_evaluation"] = (
-                monitoring_agent.evaluate_against_labels(incidents, incidents_df)
-                if incidents_df is not None else {"status": "no_labels", "by_type": {}, "missed": [], "false_positives": []})
-            return result
-
-        with st.spinner("Computing pacing, monitoring anomalies, and recommendations..."):
-            outcome = _run_safely(_run_agent, friendly="Could not run the pacing & monitoring agent.")
+        with st.status("Running pacing & monitoring...", expanded=True) as _status:
+            st.write("Reading setup…")
+            st.write("Computing pacing…")
+            st.write("Detecting anomalies…")
+            outcome = _run_safely(
+                _compute_pacing_and_monitoring, setup_canonical, spend_canonical, pacing_as_of, manual_valid,
+                tracker_df, incidents_df, friendly="Could not run the pacing & monitoring agent.")
+            st.write("Drafting recommendations…")
+            _status.update(label="Done" if outcome is not None else "Failed",
+                            state="complete" if outcome is not None else "error")
         if outcome is not None:
             if manual_valid:
                 _run_safely(
@@ -935,6 +1285,7 @@ with _tab_map[TAB_MONITOR]:
                 )
             st.session_state["pacing_agent_result"] = outcome
             st.session_state["last_execution_path"] = "local tools (direct, deterministic pacing + monitoring agent)"
+            _mark_last_run()
             _run_safely(
                 pacing_monitoring_store.save_input, "pacing-agent", setup_canonical, spend_canonical,
                 pacing_as_of, manual_valid, friendly="Could not save this run for Copilot/orchestrator tools.",
@@ -1010,7 +1361,12 @@ with _tab_map[TAB_MONITOR]:
 
             st.dataframe(
                 display_df.style.apply(_pacing_status_color, axis=1), use_container_width=True, hide_index=True,
-                column_config={c: st.column_config.Column(help="No spend data") for c in spend_dependent_cols},
+                column_config={
+                    **{c: st.column_config.Column(help="No spend data") for c in spend_dependent_cols},
+                    "Pacing": st.column_config.Column(
+                        help="Pacing ratio = spend to date ÷ expected spend to date (budget × days passed ÷ "
+                             "total days). Over 1.0 = overpacing, under 1.0 = underpacing."),
+                },
             )
 
         if result["flags"]:
@@ -1056,12 +1412,14 @@ with _tab_map[TAB_MONITOR]:
 
             st.divider()
             st.subheader(f"🚨 Monitoring & Action Feed — {len(incidents)} incident(s)")
-            st.caption(
-                "Rolling 7-day baseline (median + MAD robust z-score) detects spend spikes/drops, "
+            st.markdown(
+                f"Rolling 7-day baseline (median + {term_tip('MAD', 'Median Absolute Deviation — a robust spread measure, resistant to one outlier')} "
+                f"robust {term_tip('z-score', 'How many robust standard deviations a day is from its own 7-day baseline — above ~3 is treated as anomalous')}"
+                ") detects spend spikes/drops, "
                 "tracking failures, and CTR/CPA anomalies; underdelivery/overspend-risk incidents come "
-                "straight from the pacing table above. Sorted by severity, then money at risk."
+                "straight from the pacing table above. Sorted by severity, then money at risk.",
+                unsafe_allow_html=True,
             )
-            _chip_color = {"High": STATUS_CRITICAL, "Medium": STATUS_WARNING, "Low": STATUS_GOOD}
             if not incidents:
                 st.success("No monitoring incidents detected.")
             else:
@@ -1072,16 +1430,14 @@ with _tab_map[TAB_MONITOR]:
                     rec = _recs_by_key.get((inc["account"], inc.get("platform"), inc["anomaly_type"]))
                     q_status = _mon_queue_now.get(proposal["queue_id"], {}).get("status", "Not submitted")
                     with st.container(border=True):
-                        chip = _chip_color.get(inc["severity"], "#999999")
                         st.markdown(
-                            f"<span style='background:{chip};color:#0B1F33;padding:2px 8px;border-radius:10px;"
-                            f"font-weight:600'>{inc['severity']}</span> "
+                            f"{status_chip(inc['severity'])} "
                             f"<span style='background:#444;color:white;padding:2px 8px;border-radius:10px'>"
                             f"{inc['anomaly_type'].replace('_', ' ').title()}</span> &nbsp; "
                             f"**{inc['account']} / {inc.get('platform') or '-'}** &nbsp; "
                             f"<span style='color:#888'>{inc['first_date']} → {inc['last_date']} "
                             f"({inc['days_affected']} day(s))</span> &nbsp; "
-                            f"*status: {q_status}*",
+                            f"status: {status_chip(q_status)}",
                             unsafe_allow_html=True,
                         )
                         st.markdown(f"Expected (baseline/target): `{inc.get('baseline_median')}` — "
@@ -1148,10 +1504,26 @@ with _tab_map[TAB_MONITOR]:
                             if mini_fig is not None:
                                 st.plotly_chart(mini_fig, use_container_width=True)
 
+            st.divider()
+            st.subheader("⬇️ Download this report")
+            _mon_excel_bytes = _run_safely(
+                _sheets_to_excel_bytes,
+                {"Pacing": pd.DataFrame(rows), "Incidents": pd.DataFrame(incidents),
+                 "Recommendations": pd.DataFrame(monitoring_recs)},
+                friendly="Could not build the Excel report.",
+            )
+            if _mon_excel_bytes is not None:
+                st.download_button(
+                    "⬇️ Excel report (Pacing / Incidents / Recommendations)", _mon_excel_bytes,
+                    file_name="pacing_monitoring_report.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+
 # =============================================================================
 # 5. Approval Queue
 # =============================================================================
 with _tab_map[TAB_QUEUE]:
+    _guided_demo_banner(TAB_QUEUE)
     st.caption(
         "One queue for every QA fail and every monitoring recommendation. Nothing "
         "changes without a human decision here — approving only marks an item "
@@ -1167,25 +1539,61 @@ with _tab_map[TAB_QUEUE]:
 
     if queue is not None:
         if not queue:
-            st.info("Nothing queued yet — go to **Upload & Mapping** and click \"Run full review\".")
-        pending = [i for i in queue if i["status"] == real_governance.STATUS_PENDING]
-        decided = [i for i in queue if i["status"] != real_governance.STATUS_PENDING]
+            _empty_panel("📭", "Nothing queued yet.",
+                         "Go to **Upload & Mapping** and run QA & monitoring, or **Pacing & Monitoring** "
+                         "and run the pacing agent — findings flow into this queue automatically.")
+        pending_all = [i for i in queue if i["status"] == real_governance.STATUS_PENDING]
+        decided_all = [i for i in queue if i["status"] != real_governance.STATUS_PENDING]
 
         t1, t2, t3, t4 = st.columns(4)
-        t1.metric("Pending", len(pending))
-        t2.metric("Senior approval required", sum(1 for i in pending if i["risk_tier"] == "Senior approval required"))
+        t1.metric("Pending", len(pending_all))
+        t2.metric("Senior approval required", sum(1 for i in pending_all if i["risk_tier"] == "Senior approval required"))
         t3.metric("Approved", sum(1 for i in queue if i["status"] == real_governance.STATUS_APPROVED))
         t4.metric("Rejected", sum(1 for i in queue if i["status"] == real_governance.STATUS_REJECTED))
 
+        if queue:
+            st.divider()
+            st.markdown("**Filters**")
+            f1, f2, f3 = st.columns(3)
+            _sources = sorted({i["source"] for i in queue})
+            _severities = sorted({i["risk_tier"] for i in queue})
+            _statuses = sorted({i["status"] for i in queue})
+            picked_sources = f1.multiselect(
+                "Source", _sources, default=_sources,
+                format_func=lambda s: f"{s} ({sum(1 for i in queue if i['source'] == s)})")
+            picked_tiers = f2.multiselect(
+                "Risk tier", _severities, default=_severities,
+                format_func=lambda s: f"{s} ({sum(1 for i in queue if i['risk_tier'] == s)})")
+            picked_statuses = f3.multiselect(
+                "Status", _statuses, default=_statuses,
+                format_func=lambda s: f"{s} ({sum(1 for i in queue if i['status'] == s)})")
+
+            def _money_at_risk(item):
+                import re
+                m = re.search(r"[\d,]+\.?\d*", str(item.get("expected_impact", "")))
+                return float(m.group().replace(",", "")) if m else 0.0
+
+            severity_rank = {"Senior approval required": 0, "Standard": 1}
+            pending = sorted(
+                [i for i in pending_all if i["source"] in picked_sources and i["risk_tier"] in picked_tiers
+                 and i["status"] in picked_statuses],
+                key=lambda i: (severity_rank.get(i["risk_tier"], 2), -_money_at_risk(i)),
+            )
+            decided = [i for i in decided_all if i["source"] in picked_sources and i["risk_tier"] in picked_tiers
+                       and i["status"] in picked_statuses]
+        else:
+            pending, decided = pending_all, decided_all
+
         st.subheader(f"Pending — {len(pending)}")
-        if queue and not pending:
-            st.success("Nothing pending. Click \"Run full review\" on Upload & Mapping to (re)fill the queue.")
+        if queue and not pending_all:
+            st.success("Nothing pending — every queued item has been decided.")
+        elif queue and not pending:
+            st.info("No pending items match the filters above.")
         for item in pending:
-            tier_color = severity_color(item["risk_tier"])
             with st.container(border=True):
                 st.markdown(
-                    f"**{item['source']}** · {item['line_item']} · "
-                    f"<span style='color:{tier_color}'>● {item['risk_tier']}</span>",
+                    f"{status_chip(item['source'], icon='')} {status_chip(item['risk_tier'])} &nbsp; "
+                    f"**{item['line_item']}**",
                     unsafe_allow_html=True,
                 )
                 st.caption(item["risk_reason"])
@@ -1214,7 +1622,7 @@ with _tab_map[TAB_QUEUE]:
                         st.rerun()
 
         st.divider()
-        st.subheader(f"Decided — {len(decided)}")
+        st.subheader(f"History (decided) — {len(decided)}")
         with st.expander(f"Show {len(decided)} decided item(s)"):
             if decided:
                 st.dataframe(
@@ -1223,12 +1631,13 @@ with _tab_map[TAB_QUEUE]:
                     use_container_width=True, hide_index=True,
                 )
             else:
-                st.info("No decisions recorded yet.")
+                st.info("No decisions recorded yet (for the current filters).")
 
 # =============================================================================
 # 6. Audit Log
 # =============================================================================
 with _tab_map[TAB_AUDIT]:
+    _guided_demo_banner(TAB_AUDIT)
     st.caption(
         "Every proposal and every Approve/Reject decision, written to DynamoDB "
         "(timestamp, actor, source file, finding, evidence, proposed action, "
@@ -1243,7 +1652,9 @@ with _tab_map[TAB_AUDIT]:
 
     if log is not None:
         if not log:
-            st.info("No audit entries yet — run full review or make a decision in the Approval Queue tab.")
+            _empty_panel("🗂️", "No audit entries yet.",
+                         "Run QA & monitoring or the pacing agent, or make a decision in the "
+                         "**Approval Queue** tab — every proposal and decision lands here.")
         else:
             log_df = pd.DataFrame(log)[["timestamp", "actor", "source_file", "finding_id",
                                          "decision", "reason", "proposed_action", "evidence"]]
@@ -1260,6 +1671,7 @@ with _tab_map[TAB_AUDIT]:
 # 7. Evaluation
 # =============================================================================
 with _tab_map[TAB_EVAL]:
+    _guided_demo_banner(TAB_EVAL)
     _run_id = st.session_state.get("active_run_id", "provided-files")
     st.subheader("🎯 Anomaly detection vs. answer key")
     st.caption("Evaluated on synthetic labelled data — the daily delivery history "
@@ -1273,7 +1685,9 @@ with _tab_map[TAB_EVAL]:
 
     if anomaly_eval is not None:
         if anomaly_eval["status"] == "no_answer_key":
-            st.info("No answer key yet — run \"Run full review\" (or Pacing & Monitoring) first.")
+            _empty_panel("🎯", "No answer key yet.",
+                         "Run QA & monitoring on **Upload & Mapping**, or run the agent on "
+                         "**Pacing & Monitoring**, first.")
         else:
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Planted anomalies", anomaly_eval["planted"])
@@ -1308,7 +1722,7 @@ with _tab_map[TAB_EVAL]:
 
     if qa_eval is not None:
         if qa_eval["total_fails"] == 0:
-            st.info("No QA fails yet — run \"Run full review\" first.")
+            _empty_panel("🗂️", "No QA fails yet.", "Run QA & monitoring on **Upload & Mapping** first.")
         else:
             st.caption(qa_eval["note"])
             st.dataframe(pd.DataFrame(qa_eval["mapped"]), use_container_width=True, hide_index=True)
@@ -1376,6 +1790,7 @@ with _tab_map[TAB_EVAL]:
 # 8. Copilot
 # =============================================================================
 with _tab_map[TAB_CHAT]:
+    _guided_demo_banner(TAB_CHAT)
     st.subheader("Ask the copilot about findings")
     st.caption(
         "Routes to the deployed AgentCore runtime first; if that call fails "
@@ -1383,6 +1798,19 @@ with _tab_map[TAB_CHAT]:
         "reply is tagged with which path actually served it — shown in the "
         "banner above too."
     )
+
+    _quick_prompts = [
+        "What failed in pre-launch QA?",
+        "Which campaigns are overpacing?",
+        "Any tracking issues?",
+        "What needs my approval?",
+        "Summarise today for my manager",
+    ]
+    _qp_cols = st.columns(len(_quick_prompts))
+    for _qp_col, _qp_text in zip(_qp_cols, _quick_prompts):
+        if _qp_col.button(_qp_text, key=f"quickprompt-{_qp_text}"):
+            st.session_state["queued_prompt"] = _qp_text
+            st.rerun()
 
     def _local_orchestrator():
         from model.load import load_model
@@ -1416,7 +1844,7 @@ with _tab_map[TAB_CHAT]:
                 st.caption(f"via {path}")
             st.write(text)
 
-    prompt = st.chat_input("e.g. What setup errors were found this campaign?")
+    prompt = st.chat_input("e.g. What setup errors were found this campaign?") or st.session_state.pop("queued_prompt", None)
     if prompt:
         st.session_state["chat_history"].append(("user", prompt, None))
         with st.chat_message("user"):
@@ -1673,11 +2101,9 @@ with _tab_map[TAB_SANDBOX]:
         sandbox_queue_items = governance.list_queue()
         if sandbox_queue_items:
             for item in sandbox_queue_items:
-                color = severity_color(item["status"])
                 with st.container(border=True):
                     st.markdown(
-                        f"**#{item['queue_id']}** · finding #{item['finding_id']} · "
-                        f"<span style='color:{color}'>● {item['status']}</span>",
+                        f"**#{item['queue_id']}** · finding #{item['finding_id']} · {status_chip(item['status'])}",
                         unsafe_allow_html=True,
                     )
                     st.write(item["proposed_action"])

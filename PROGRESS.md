@@ -190,6 +190,24 @@ Two UI-only follow-ups (no logic changes): NXT24 brand colors for the nav tabs/p
 | Proposed changes go through the agreed approval rules and are recorded in the audit log | ✅ | `submit_monitoring_agent_proposals`/`submit_pacing_proposals` → `assess_risk_tier` → `decide()` → `_log_audit`, tested end to end |
 | Pre-launch QA agent untouched, all QA tests pass unchanged | ✅ | No edits to `qa.py`/the matcher/the 48-rule engine/QA tabs/QA tests; full suite (133) green |
 
+### Step 16b — Fix: Pacing & Monitoring chart crash + AppTest smoke tests
+- **Bug**: `add_vline(x=pd.Timestamp(...), ..., annotation_text=...)` raised `TypeError: Addition/subtraction of integers and integer-arrays with Timestamp is no longer supported` on the installed plotly/pandas versions (plotly's annotation-offset math does integer arithmetic on the Timestamp internally) — crashed the cumulative-spend chart as soon as a real pacing run had daily performance data.
+- **Fix**: new `_add_today_marker()` helper replaces every datetime-`x` `add_vline`/`add_hline` with `add_shape(type="line", ...)` + a separate `add_annotation(...)`, passing the date as an ISO string (audited the whole file — this was the only call site). Every chart render (cumulative spend, daily mini-charts, Sandbox findings-by-error-type) is now wrapped in the existing `_run_safely` helper so a chart failure shows "Chart unavailable" instead of a traceback, and the rest of the tab still renders.
+- **Tests**: new `app/agent/tests/test_dashboard_smoke.py` uses Streamlit's `AppTest` to render the entire dashboard script (every `st.tabs()` body executes on every run regardless of which tab is visually selected) against the bundled QA files plus a synthesized Setup+Spend+Labels pacing workbook with performance columns, asserting no exception anywhere — reproduced the original crash when run against the pre-fix code, confirming the test actually catches this bug class. `streamlit`/`plotly` installed ad hoc into `app/agent/.venv` (not declared in `pyproject.toml`, matching the existing `pytest` precedent) so these tests run via the same `uv run pytest` command as the rest of the suite. 134 tests pass.
+
+### Step 17 — UI/UX polish (no rule/formula/detector/matcher/parser/pipeline changes)
+- **Ask**: presentation-only pass across the whole dashboard — a Home tab, a global KPI strip, consistent status chips, Approval Queue as filterable cards, a Guided Demo mode, friendly empty/loading/error states, Excel/CSV downloads, Copilot quick prompts, and general layout/branding — explicitly forbidding any change to QA/pacing/monitoring logic, with the full suite (including the new AppTest smoke tests) passing at the end.
+- **Home tab** (new, first tab): two cards (Pre-launch QA Agent / Pacing & Monitoring Agent) each showing issues found, items awaiting approval, and last run, a 4-step "How it works" strip, and a Responsible-AI note. Streamlit's `st.tabs()` has no API to switch tabs programmatically (confirmed against the installed version's signature), so each card's "Open ... →" button sets a nav-hint shown as "👉 Click the **X** tab above" rather than faking a jump.
+- **Global KPI strip**: QA issues / monitoring incidents (H/M/L) / awaiting approval / money at risk / last run, rendered once above `st.tabs()` (so it sits below the existing run/rule-set/execution-path banner on every tab); the Pacing tab's own more detailed strip is untouched, not duplicated. "Awaiting approval" correctly sums both the QA queue (scoped to the active run id) and the pacing/monitoring queue (always under the fixed `"pacing-agent"` run id) — these are two different queues under the hood.
+- **Status chips**: `severity_color()` rewritten as one keyword-based classifier (red: fail/overpacing/underpacing/high/critical/senior-approval/rejected; amber: caution/warning/medium/pending; green: pass/on-track/low/approved; grey: can't-check/not-started/flight-ended/data-gap) plus a `status_chip()` pill-badge renderer and a `tag_chip()` outlined tag (used for "Agreed checklist"/"Copilot-suggested" in the banner) — applied to QA fail cards, pacing table status column, monitoring incident cards, the Approval Queue, and the Sandbox queue. Intentional change from Step 16: "Underpacing" is now red (was amber), matching this task's explicit red/amber/green/grey spec.
+- **Approval Queue as cards**: source/risk-tier chips directly on each card, Source/Risk tier/Status filters with live counts, sorted by risk tier then an estimated money-at-risk parsed from the expected-impact text, decided items collapsed into a "History" section.
+- **Guided Demo**: sidebar toggle + "Load demo data" button (runs `real_governance.run_full_review()` for QA, plus the deterministic pacing/monitoring computation — extracted into a shared `_compute_pacing_and_monitoring()` helper used by both the tab's own "Run" button and this one — against a small embedded sample Setup+Spend+Labels dataset, no file upload needed) and a step banner (Home → QA → Pacing & Monitoring → Approval Queue → Audit Log → Evaluation) with Prev/Next on every tab.
+- **Empty/loading/error states**: friendly `_empty_panel()` icon+headline+next-action panels replace bare `st.info()` calls (including fixing several that referenced a "Run full review" button that no longer exists); QA/pacing runs now use `st.status()` with named steps instead of a bare spinner; `_run_safely` (friendly message + collapsed "Technical details", never a raw traceback) is unchanged and used more widely.
+- **Downloads**: QA report as Excel (Fails/Data Gaps/Passes/Match Table sheets) + a findings CSV; Pacing & Monitoring as Excel (Pacing/Incidents/Recommendations sheets); the existing Audit Log CSV export is unchanged.
+- **Copilot quick prompts**: 5 clickable chips above the chat input that queue a prompt (`st.chat_input` can't be set programmatically, so a chip click stores the text and the next rerun treats it exactly like a typed-and-submitted message).
+- **Layout/branding**: NXT24 purple/cyan palette kept exactly; base font size raised to 15px; a `term_tip()` inline tooltip (native `title=` attribute, no JS) on "MAD"/"z-score" in the monitoring caption and a `help=` tooltip on the pacing table's "Pacing" column explaining the ratio.
+- **Tests**: `test_dashboard_smoke.py` extended with a second AppTest scenario driving the new surface end to end — Home nav buttons, Guided Demo toggle + "Load demo data", approving one Approval Queue item and rejecting another (each with a mandatory reason), and a Copilot quick-prompt click — asserting no exception at every step. 135 tests pass; the pre-existing QA/pacing/monitoring suites are untouched and still green.
+
 ## What's committed
 
 | Commit | What |
@@ -216,6 +234,19 @@ Two UI-only follow-ups (no logic changes): NXT24 brand colors for the nav tabs/p
 | `93a77cc` | UI: consolidate Upload & Mapping into one 4-file upload section + one "Run QA & monitoring" button (no rule-evaluation changes) |
 | `e34d5ce` | Step 14: rebuild Pacing & Monitoring as an autonomous agency pacing agent, independent of QA, with a real daily-spend formula and anomaly detection |
 | `6ad8878` | Step 15: pacing agent works with partial data — required-vs-optional fields, "-" instead of 0 for missing spend, manual campaign entry, audit logging |
+| `537dfc6` | Record Step 15 commit hash in PROGRESS.md |
+| `3929aa5` | Fix pacing manual-entry crash and robust Setup date/column detection |
+| `e2e23bd` | N11 benchmark Phase 1: stable IDs, performance columns, incidents sheet |
+| `edb34b1` | N11 benchmark Phase 3: deterministic performance monitoring agent |
+| `61dc7b0` | Fix: restore accidentally-overwritten specialists/monitoring.py |
+| `7fa883c` | N11 benchmark Phase 4: monitoring-agent recommendations -> Approval Queue |
+| `b0d0ffe` | N11 benchmark Phase 5: orchestrator tools + Copilot grounding (additive) |
+| `68e13d0` | N11 benchmark Phase 5 (cont.): Monitoring evaluation section in Evaluation tab |
+| `07f75e1` | N11 benchmark Phases 4+6: Monitoring & Action Feed, KPI strip, charts |
+| `51621c0` | N11 benchmark Phase 7: recommendation -> queue -> decision -> audit test |
+| `e29105f` | Update PROGRESS.md with the N11 benchmark checklist for Pacing & Monitoring |
+| `40b29b5` | Fix Pacing & Monitoring chart crash (add_vline + Timestamp) and add AppTest smoke tests |
+| _(this commit)_ | Step 17: UI/UX polish — Home tab, global KPI strip, status chips, Approval Queue cards, Guided Demo, downloads, Copilot quick prompts |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
