@@ -95,7 +95,7 @@ Status as of Step 10 (fix: generic Upload & Mapping now auto-detects the real cl
 | `79d3672` | Record Step 8 commit hash in PROGRESS.md |
 | `68ff313` | Step 9: demo polish — unified tab flow, persistent context banner, single primary "Run full review" action with genuine per-step progress, consistent severity/Observed-vs-Projected labeling, no raw IDs/jargon in headings |
 | `eac7b37` | Record Step 9 commit hash in PROGRESS.md |
-| _pending_ | Step 10: fix KeyError 'io_id' — auto-detect and route recognizable real-client layouts (DV360 SDF, media brief) to dedicated parsers, required-field block message, 0.7-confidence suggestion floor, budget-column alias preference, parity with Run full review |
+| `df28a9e` | Step 10: fix KeyError 'io_id' — auto-detect and route recognizable real-client layouts (DV360 SDF, media brief) to dedicated parsers, required-field block message, 0.7-confidence suggestion floor, budget-column alias preference, parity with Run full review |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
