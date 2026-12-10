@@ -253,28 +253,39 @@ if has_real_data():
         t3.metric("Data gaps", len(gap_groups))
         t4.metric("Unmatched MP lines", len(unmatched_lines))
 
-        # ---- 1. Fails first, as the headline ----
-        st.subheader(f"🔴 Failures — {len(fails)} need a fix before launch")
+        # ---- 1. Fails first, as the headline — one card per rule, all affected
+        # lines listed inside it ----
+        n_fail_rules = fails["rule_id"].nunique() if not fails.empty else 0
+        st.subheader(f"🔴 Failures — {n_fail_rules} rule(s), {len(fails)} line-level issue(s)")
         if fails.empty:
             st.success("No failures — every checkable rule passed.")
         else:
             severity_rank = {"high": 0, "medium": 1, "low": 2}
             fails["_rank"] = fails["severity"].map(severity_rank).fillna(1)
-            fails = fails.sort_values(["_rank", "rule_id"])
-            for _, row in fails.iterrows():
-                color = STATUS_CRITICAL if row["severity"] == "high" else STATUS_WARNING
+            rule_order = (
+                fails.groupby("rule_id")["_rank"].min().sort_values().index
+            )
+            for rule_id in rule_order:
+                group = fails[fails["rule_id"] == rule_id].sort_values("mp_row_id")
+                first = group.iloc[0]
+                color = STATUS_CRITICAL if first["severity"] == "high" else STATUS_WARNING
                 with st.container(border=True):
                     st.markdown(
-                        f"<span style='color:{color}'>● {row['severity'].upper()}</span> "
-                        f"**Rule {row['rule_id']} ({row['level']})** — {row['description']} "
-                        f"· line `{row['mp_row_id']}`" + (f" / IO `{row['io_id']}`" if pd.notna(row["io_id"]) else ""),
+                        f"<span style='color:{color}'>● {first['severity'].upper()}</span> "
+                        f"**Rule {rule_id} ({first['level']})** — {first['description']} "
+                        f"· affects {len(group)} line(s)",
                         unsafe_allow_html=True,
                     )
-                    cc1, cc2, cc3 = st.columns(3)
-                    cc1.markdown(f"**Expected:** {row['expected']}")
-                    cc2.markdown(f"**Actual:** {row['actual']}")
-                    cc3.markdown(f"**Evidence:** {row['evidence']}")
-                    st.markdown(f"**Suggested fix:** {row['fix']}")
+                    for _, row in group.iterrows():
+                        st.markdown(
+                            "---\n"
+                            f"**Line** `{row['mp_row_id']}`" + (f" / IO `{row['io_id']}`" if pd.notna(row["io_id"]) else "")
+                        )
+                        cc1, cc2, cc3 = st.columns(3)
+                        cc1.markdown(f"**Expected:** {row['expected']}")
+                        cc2.markdown(f"**Actual:** {row['actual']}")
+                        cc3.markdown(f"**Evidence:** {row['evidence']}")
+                        st.markdown(f"**Suggested fix:** {row['fix']}")
 
         st.divider()
 

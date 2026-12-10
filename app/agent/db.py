@@ -69,7 +69,7 @@ def init_schema():
             media VARCHAR,
             format VARCHAR,
             planned_budget DOUBLE,
-            io_id BIGINT,
+            io_id VARCHAR,
             confidence DOUBLE,
             method VARCHAR
         )
@@ -88,7 +88,7 @@ def init_schema():
             fix VARCHAR,
             unlocked_by VARCHAR,
             mp_row_id VARCHAR,
-            io_id BIGINT,
+            io_id VARCHAR,
             match_confidence DOUBLE
         )
     """)

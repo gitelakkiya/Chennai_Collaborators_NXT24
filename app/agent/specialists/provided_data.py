@@ -27,6 +27,31 @@ QA_CHECKLIST_FILE = "QA & Monitoring Rules, Expected Errors and Incidents.xlsx"
 
 MATCH_CONFIDENCE_THRESHOLD = 0.55  # below this, we report "no match" rather than guess
 
+NOT_SET_SDF = "Not set (blank in SDF)"
+NOT_SET_MP = "Not set (blank in media plan)"
+
+
+def _id_str(series: pd.Series) -> pd.Series:
+    """Format an ID column as clean strings ('1032592606', not '1032592606.0').
+    IDs are identifiers, not numbers — this must run right at ingestion so
+    every downstream match/lookup/display sees the same string."""
+    return series.apply(lambda v: None if pd.isna(v) else str(int(v)) if isinstance(v, float) else str(v))
+
+
+def _display(value, not_set=NOT_SET_SDF):
+    """Turn a raw field value into something readable: real NaN/None/empty
+    becomes an explicit 'Not set' message instead of the literal 'nan'."""
+    if value is None:
+        return None
+    if isinstance(value, float) and pd.isna(value):
+        return not_set
+    if isinstance(value, str) and value.strip() in ("", "nan", "None"):
+        return not_set
+    if isinstance(value, (list, tuple)):
+        cleaned = [v for v in value if _display(v, not_set) != not_set]
+        return cleaned if cleaned else not_set
+    return value
+
 
 # ---- Media plan -------------------------------------------------------------
 
@@ -99,6 +124,17 @@ def load_dsp_export() -> dict:
     io["budget"] = [b[0] for b in budgets]
     io["flight_start"] = [b[1] for b in budgets]
     io["flight_end"] = [b[2] for b in budgets]
+
+    # IDs are identifiers, not numbers — keep them as strings everywhere from
+    # ingestion onward so matching and display never pick up a stray ".0".
+    io["Io Id"] = _id_str(io["Io Id"])
+    io["Campaign Id"] = _id_str(io["Campaign Id"])
+    li["Io Id"] = _id_str(li["Io Id"])
+    li["Line Item Id"] = _id_str(li["Line Item Id"])
+    ag["Line Item Id"] = _id_str(ag["Line Item Id"])
+    ag["Ad Group Id"] = _id_str(ag["Ad Group Id"])
+    ads["Ad Group Id"] = _id_str(ads["Ad Group Id"])
+    ads["Ad Id"] = _id_str(ads["Ad Id"])
 
     return {"io": io, "li": li, "ag": ag, "ads": ads}
 
@@ -260,7 +296,7 @@ def match_media_plan_to_dsp(mp_df: pd.DataFrame, io_df: pd.DataFrame) -> pd.Data
                 "media": mp_row["media"],
                 "format": mp_row["format"],
                 "planned_budget": mp_row["planned_budget"],
-                "io_id": int(best_io_id),
+                "io_id": best_io_id,  # already a string — see _id_str() in load_dsp_export
                 "confidence": round(best_confidence, 3),
                 "method": "; ".join(best_reasons),
             })
@@ -278,9 +314,7 @@ def match_media_plan_to_dsp(mp_df: pd.DataFrame, io_df: pd.DataFrame) -> pd.Data
                     + "; ".join(best_reasons)
                 ) if best_io_id is not None else "; ".join(best_reasons),
             })
-    out = pd.DataFrame(rows)
-    out["io_id"] = out["io_id"].astype("Int64")  # nullable int: keeps real Io Ids exact, None stays None
-    return out
+    return pd.DataFrame(rows)
 
 
 # ---- QA rule evaluation ------------------------------------------------------
@@ -378,8 +412,10 @@ def _finding(rule: dict, status: str, expected, actual, evidence: str,
         "level": rule["level"],
         "description": rule["description"],
         "status": status,  # pass | fail | cant_check
-        "expected": expected,
-        "actual": actual,
+        # expected is almost always from the media plan, actual from the SDF —
+        # blanks get a readable "Not set" message instead of the literal "nan".
+        "expected": _display(expected, NOT_SET_MP),
+        "actual": _display(actual, NOT_SET_SDF),
         "evidence": evidence,
         "source": "Agreed rule",  # every rule here comes from the real checklist file
         "severity": _SEVERITY_HINTS.get(rid, "medium") if status == "fail" else None,
@@ -682,7 +718,7 @@ def ingest_provided_files() -> dict:
         conn.execute(
             "INSERT INTO provided_mp_dsp_match VALUES (?, ?, ?, ?, ?, ?, ?)",
             [m["mp_row_id"], m["media"], m["format"], float(m["planned_budget"]),
-             int(m["io_id"]) if pd.notna(m["io_id"]) else None,
+             m["io_id"] if pd.notna(m["io_id"]) else None,
              float(m["confidence"]) if pd.notna(m["confidence"]) else None, m["method"]],
         )
     for f in result["findings"]:
@@ -693,7 +729,7 @@ def ingest_provided_files() -> dict:
              str(f["actual"]) if f["actual"] is not None else None,
              f["evidence"], f["source"], f.get("severity"), f.get("fix"), f.get("unlocked_by"),
              f["mp_row_id"],
-             int(f["io_id"]) if pd.notna(f["io_id"]) else None,
+             f["io_id"] if pd.notna(f["io_id"]) else None,
              float(f["match_confidence"]) if pd.notna(f["match_confidence"]) else None],
         )
     conn.close()
