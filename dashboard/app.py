@@ -1218,6 +1218,32 @@ with _tab_map[TAB_EVAL]:
             else:
                 st.success("Every matched row agrees with the tracker within tolerance.")
 
+    st.divider()
+    st.subheader("📈 Monitoring — detector evaluation")
+    if _pacing_result is None or not _pacing_result.get("incidents") and _pacing_result.get("labels_evaluation", {}).get("status") == "no_labels":
+        st.info("No monitoring incidents or labelled replay yet — run **Pacing & Monitoring** with a Performance "
+                "sheet (and optionally an Incidents/Labels sheet) to evaluate the detectors.")
+    else:
+        labels_eval = _pacing_result.get("labels_evaluation") or {"status": "no_labels", "by_type": {}}
+        if labels_eval["status"] == "no_labels":
+            st.caption(f"{len(_pacing_result.get('incidents', []))} incident(s) detected — no Incidents/Labels "
+                       "sheet was uploaded, so no precision/recall is reported (would be fabricated otherwise).")
+        else:
+            st.caption("Evaluated on labelled replay — precision/recall per anomaly type against the uploaded "
+                       "Incidents/Labels sheet.")
+            eval_rows = [{"anomaly_type": t, **v} for t, v in labels_eval["by_type"].items()
+                         if v["true_positives"] or v["false_positives"] or v["false_negatives"]]
+            if eval_rows:
+                st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+            else:
+                st.info("No labelled incidents of any detector type to evaluate against.")
+            if labels_eval["missed"]:
+                st.warning(f"{len(labels_eval['missed'])} labelled incident(s) missed:")
+                st.dataframe(pd.DataFrame(labels_eval["missed"]), use_container_width=True, hide_index=True)
+            if labels_eval["false_positives"]:
+                st.warning(f"{len(labels_eval['false_positives'])} detector flag(s) not in the labelled replay:")
+                st.dataframe(pd.DataFrame(labels_eval["false_positives"]), use_container_width=True, hide_index=True)
+
 # =============================================================================
 # 8. Copilot
 # =============================================================================
