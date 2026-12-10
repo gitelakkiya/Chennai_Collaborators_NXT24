@@ -164,3 +164,53 @@ def test_evaluate_against_labels_with_no_labels_is_explicit_not_fabricated():
     result = monitoring.evaluate_against_labels([], None)
     assert result["status"] == "no_labels"
     assert result["by_type"] == {}
+
+
+# ---- Phase 4: recommendations -> Approval Queue -> audit log, idempotent --
+
+def test_monitoring_agent_recommendations_submit_to_queue_tagged_source_monitoring(fake_dynamo):
+    from specialists import real_governance
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    recs = monitoring.build_monitoring_recommendations(incidents)
+
+    result = real_governance.submit_monitoring_agent_proposals("run-1", recs)
+    assert result["newly_queued"] == 1
+    queue = real_governance.list_queue(run_id="run-1")
+    assert len(queue) == 1
+    assert queue[0]["source"] == "Monitoring"
+    assert queue[0]["risk_tier"] in ("Standard", "Senior approval required")
+
+
+def test_resubmitting_monitoring_agent_recommendations_does_not_duplicate(fake_dynamo):
+    from specialists import real_governance
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    recs = monitoring.build_monitoring_recommendations(incidents)
+
+    real_governance.submit_monitoring_agent_proposals("run-1", recs)
+    second = real_governance.submit_monitoring_agent_proposals("run-1", recs)
+    assert second["newly_queued"] == 0
+    assert second["already_queued"] == 1
+    assert len(fake_dynamo.Table(real_governance.APPROVAL_TABLE).items) == 1
+
+
+def test_cap_or_pause_recommendation_requires_senior_approval(fake_dynamo):
+    from specialists import real_governance
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360",
+              "conversions": 10} for d in range(1, 8)]
+    rows.append({"market": "SE", "day": date(2026, 1, 8), "account": "Acme", "cost": 100.0, "platform": "DV360",
+                  "conversions": 2})
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    recs = monitoring.build_monitoring_recommendations(incidents)
+    assert any("cap" in r["proposed_change"].lower() or "pause" in r["proposed_change"].lower() for r in recs)
+
+    real_governance.submit_monitoring_agent_proposals("run-2", recs)
+    queue = real_governance.list_queue(run_id="run-2")
+    assert queue[0]["risk_tier"] == "Senior approval required"
