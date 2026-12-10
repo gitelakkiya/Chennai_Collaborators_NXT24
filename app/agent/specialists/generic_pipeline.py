@@ -22,7 +22,7 @@ import pandas as pd
 
 from specialists import column_mapping, generic_ingestion, mapping_profiles, normalization
 
-GENERIC_QA_SOURCE = "Generic QA (canonical fields) — not the client's DV360-specific 48-item checklist"
+GENERIC_QA_SOURCE = "Copilot-suggested check (canonical fields) — not the client's DV360-specific 48-item checklist"
 
 
 def _resolve_test_fixtures_dir() -> str:

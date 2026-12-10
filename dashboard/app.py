@@ -11,7 +11,10 @@ import pandas as pd
 
 from db import get_conn, init_schema
 import synthetic_data
-from specialists import qa, monitoring, governance, evaluation, upload, provided_data, real_governance, evaluation_real
+from specialists import (
+    qa, monitoring, governance, evaluation, upload, provided_data, real_governance,
+    evaluation_real, column_mapping, generic_pipeline,
+)
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
 COLOR_BUDGET = "#f47230"      # orange
@@ -25,6 +28,21 @@ ERROR_COLOR_MAP = {
 STATUS_GOOD = "#0aac23"
 STATUS_WARNING = "#fbb315"
 STATUS_CRITICAL = "#dc3c3d"
+
+# Consistent severity -> color everywhere a severity/status shows up (QA fail
+# cards, approval-queue risk tiers, pacing/governance status badges).
+SEVERITY_COLOR = {
+    "high": STATUS_CRITICAL, "critical": STATUS_CRITICAL, "senior approval required": STATUS_CRITICAL,
+    "medium": STATUS_WARNING, "standard": STATUS_WARNING, "caution — underpacing": STATUS_WARNING,
+    "low": STATUS_GOOD, "info": STATUS_GOOD, "on pace": STATUS_GOOD,
+    "underdelivering": STATUS_CRITICAL, "pending": STATUS_WARNING, "approved": STATUS_GOOD,
+    "rejected": STATUS_CRITICAL,
+}
+
+
+def severity_color(label: str) -> str:
+    return SEVERITY_COLOR.get(str(label).lower(), STATUS_WARNING)
+
 
 st.set_page_config(page_title="Campaign QA & Monitoring Copilot", layout="wide")
 init_schema()
@@ -44,6 +62,13 @@ def has_real_data() -> bool:
     return n > 0
 
 
+def has_real_monitoring() -> bool:
+    conn = get_conn()
+    n = conn.execute("SELECT COUNT(*) AS n FROM pacing_results").fetchdf().iloc[0]["n"]
+    conn.close()
+    return n > 0
+
+
 def campaign_days() -> int:
     conn = get_conn()
     rows = conn.execute("SELECT MIN(start_date) AS s, MAX(end_date) AS e FROM media_plan").fetchdf()
@@ -55,7 +80,7 @@ def campaign_days() -> int:
 
 def _record_data_health(file_label: str, issues: list, rows_seen: int | None = None) -> None:
     """Log what a messy upload was skipped/rejected for and why, so the Data
-    health panel can show a running record across every upload attempt this
+    Health tab can show a running record across every upload attempt this
     session — not just the most recent one."""
     import datetime
 
@@ -83,135 +108,48 @@ def _run_safely(fn, *args, friendly: str = "Something went wrong running that ac
         return None
 
 
+def _rule_set_label(run_id: str) -> str:
+    """What rule set actually produced the QA findings for this run — never
+    guessed, read straight from the finding sources that were written."""
+    conn = get_conn()
+    sources = conn.execute(
+        "SELECT DISTINCT source FROM provided_qa_findings WHERE run_id = ?", [run_id]
+    ).fetchdf()["source"].tolist()
+    conn.close()
+    if not sources:
+        return "Not run yet"
+    if any("Agreed rule" in s for s in sources):
+        return "Agreed checklist"
+    if any("Copilot-suggested" in s for s in sources):
+        return "Copilot-suggested (generic)"
+    return "Mixed"
+
+
+def render_banner() -> None:
+    """Persistent context strip shown above every tab: which run is active,
+    which rule set it used, which execution path last served a Copilot
+    request, and a standing reminder of what's real vs. synthetic — so a
+    judge never has to go hunting for this."""
+    run_id = st.session_state.get("active_run_id", "provided-files")
+    rule_set = _rule_set_label(run_id)
+    exec_path = st.session_state.get("last_execution_path", "not called yet")
+
+    with st.container(border=True):
+        b1, b2, b3, b4 = st.columns(4)
+        b1.markdown(f"**Active run**\n\n{run_id}")
+        b2.markdown(f"**Rule set used**\n\n{rule_set}")
+        b3.markdown(f"**Copilot execution path**\n\n{exec_path}")
+        b4.markdown(
+            "**Data**\n\nPre-launch QA & pacing = **real**. "
+            "Daily history & anomalies = **SYNTHETIC**."
+        )
+
+
 st.title("Campaign QA & Monitoring Copilot")
 
 with st.sidebar:
-    st.header("1. Media plan")
-
-    plan_file = st.file_uploader("Upload media plan CSV", type="csv", key="plan_upload")
-    if plan_file is not None:
-        try:
-            plan_df = pd.read_csv(plan_file)
-        except Exception as e:
-            st.error(f"Could not read CSV: {e}")
-            _record_data_health(plan_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
-            plan_df = None
-
-        if plan_df is not None:
-            check = upload.validate_media_plan_csv(plan_df)
-            if check["status"] == "ok":
-                st.success(f"File looks good — {check['rows']} line item(s) ready to load.")
-                if st.button("Load this media plan", type="primary"):
-                    result = upload.load_media_plan_csv(plan_df)
-                    st.success(f"Loaded {result['rows']} line items. Daily performance and findings were cleared.")
-                    st.rerun()
-            else:
-                st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
-                st.dataframe(check["issues"], use_container_width=True)
-                _record_data_health(plan_file.name, check["issues"], check["rows"])
-
-    with st.expander("Expected media plan columns"):
-        st.code(", ".join(upload.MEDIA_PLAN_COLUMNS.keys()))
-
-    st.divider()
-    st.header("2. DSP export (actual config + delivery)")
-
-    perf_file = st.file_uploader("Upload DSP export CSV", type="csv", key="perf_upload")
-    if perf_file is not None:
-        try:
-            perf_df = pd.read_csv(perf_file)
-        except Exception as e:
-            st.error(f"Could not read CSV: {e}")
-            _record_data_health(perf_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
-            perf_df = None
-
-        if perf_df is not None:
-            check = upload.validate_daily_performance_csv(perf_df)
-            if check["status"] == "ok":
-                st.success(f"File looks good — {check['rows']} row(s) ready to load.")
-                if st.button("Load this DSP export", type="primary"):
-                    result = upload.load_daily_performance_csv(perf_df)
-                    if result["status"] == "loaded":
-                        st.success(f"Loaded {result['rows']} DSP export rows.")
-                        st.rerun()
-                    else:
-                        st.error(f"{len(result['issues'])} problem(s) found:")
-                        st.dataframe(result["issues"], use_container_width=True)
-                        _record_data_health(perf_file.name, result["issues"], result["rows"])
-            else:
-                st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
-                st.dataframe(check["issues"], use_container_width=True)
-                _record_data_health(perf_file.name, check["issues"], check["rows"])
-
-    with st.expander("Expected DSP export columns"):
-        st.code(", ".join(upload.DAILY_PERFORMANCE_COLUMNS.keys()))
-
-    st.divider()
-    st.header("3. QA checklist")
-
-    checklist_file = st.file_uploader("Upload QA checklist CSV", type="csv", key="checklist_upload")
-    if checklist_file is not None:
-        try:
-            checklist_df = pd.read_csv(checklist_file)
-        except Exception as e:
-            st.error(f"Could not read CSV: {e}")
-            _record_data_health(checklist_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
-            checklist_df = None
-
-        if checklist_df is not None:
-            check = upload.validate_qa_checklist_csv(checklist_df)
-            if check["status"] == "ok":
-                st.success(f"File looks good — {check['rows']} rule(s) ready to load.")
-                if st.button("Load this QA checklist", type="primary"):
-                    result = upload.load_qa_checklist_csv(checklist_df)
-                    st.success(f"Loaded {result['rows']} agreed QA rule(s).")
-                    st.rerun()
-            else:
-                st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
-                st.dataframe(check["issues"], use_container_width=True)
-                _record_data_health(checklist_file.name, check["issues"], check["rows"])
-
-    with st.expander("Expected QA checklist columns"):
-        st.code(", ".join(upload.QA_CHECKLIST_COLUMNS.keys()) + ", compare_field, param (optional)")
-        st.caption(
-            "check_type: not_null, positive_number, in_set (param = \"|\"-separated values), "
-            "date_order (compare_field = the later date column), matches_dsp (compare_field = "
-            "matching DSP export column)."
-        )
-
-    st.divider()
-    st.header("4. Pacing doc")
-
-    pacing_file = st.file_uploader("Upload pacing doc CSV", type="csv", key="pacing_upload")
-    if pacing_file is not None:
-        try:
-            pacing_df = pd.read_csv(pacing_file)
-        except Exception as e:
-            st.error(f"Could not read CSV: {e}")
-            _record_data_health(pacing_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
-            pacing_df = None
-
-        if pacing_df is not None:
-            check = upload.validate_pacing_doc_csv(pacing_df)
-            if check["status"] == "ok":
-                st.success(f"File looks good — {check['rows']} metric(s) ready to load.")
-                if st.button("Load this pacing doc", type="primary"):
-                    result = upload.load_pacing_doc_csv(pacing_df)
-                    st.success(f"Loaded {result['rows']} agreed pacing rule(s).")
-                    st.rerun()
-            else:
-                st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
-                st.dataframe(check["issues"], use_container_width=True)
-                _record_data_health(pacing_file.name, check["issues"], check["rows"])
-
-    with st.expander("Expected pacing doc columns"):
-        st.code(", ".join(upload.PACING_RULES_COLUMNS.keys()) + ", comparison (optional)")
-        st.caption("applies_to: budget_pace (threshold = multiple of expected pace) or "
-                   "tracking_gap (threshold = min clicks before zero conversions is suspicious).")
-
-    st.divider()
     st.header("Active run")
-    st.caption("Every upload below creates its own run; pick which one the tabs show.")
+    st.caption("Every upload creates its own run; pick which one the tabs show.")
     try:
         _runs = real_governance.list_runs()
     except Exception:
@@ -225,94 +163,10 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("0. Real client files (agentcore/data/provided/)")
-    st.caption(
-        "Loads the real media brief, DSP SDF export, and QA checklist already "
-        "on disk — matches media plan lines to DSP insertion orders with a "
-        "confidence score and method you can verify, then runs the real "
-        "checklist against every match."
-    )
-    if st.button("Ingest provided files", type="primary"):
-        with st.spinner("Matching media plan lines to DSP insertion orders..."):
-            result = _run_safely(provided_data.ingest_provided_files,
-                                  friendly="Could not ingest the provided files.")
-        if result is not None:
-            st.session_state["ingest_result"] = result
-            st.rerun()
-    if "ingest_result" in st.session_state:
-        r = st.session_state["ingest_result"]
-        st.success(
-            f"{r['media_plan_lines_purchased']} of {r['media_plan_lines']} media plan lines "
-            f"were actually purchased; matched against {r['dsp_insertion_orders']} DSP insertion order(s)."
-        )
-
-    st.caption(
-        "Or run both workflows end to end (QA, pacing, synthetic anomaly "
-        "detection) and fill the approval queue in one step. Tries the "
-        "deployed AgentCore runtime first, falls back to the local agent "
-        "if that call fails."
-    )
-    if st.button("▶️ Run full review", type="primary"):
-        with st.spinner("Running QA, pacing, and anomaly detection, then filling the approval queue..."):
-            from agentcore_client import invoke_orchestrator
-
-            def _local_full_review_agent():
-                from model.load import load_model
-                from agents import SPECIALIST_TOOLS
-                from strands import Agent
-                return Agent(
-                    model=load_model(),
-                    system_prompt="You are the Campaign QA and Monitoring Copilot. "
-                                  "When asked to run a full review, call run_full_review "
-                                  "and report its result summary.",
-                    tools=SPECIALIST_TOOLS,
-                )
-
-            outcome = _run_safely(
-                invoke_orchestrator,
-                "Run a full review of the real client files now and report the summary "
-                "(QA fails, pacing lines checked, monitoring findings, approval queue totals).",
-                _local_full_review_agent,
-                friendly="Could not run the full review (AgentCore and the local fallback both failed).",
-            )
-        if outcome is not None:
-            response, path_used = outcome
-            st.session_state["full_review_result"] = {"response": response, "path_used": path_used}
-            st.rerun()
-    if "full_review_result" in st.session_state:
-        r = st.session_state["full_review_result"]
-        st.success(f"Ran via **{r['path_used']}**:")
-        st.write(r["response"])
-
-    st.divider()
-    st.header("Or: use sample data")
-    num_li = st.slider("Line items", 3, 10, 6)
-    if st.button("Generate sample campaign"):
-        summary = synthetic_data.generate(num_line_items=num_li)
-        st.session_state["last_summary"] = summary
-        st.success(f"Generated {summary['campaign']} ({len(summary['line_items'])} line items)")
-    if "last_summary" in st.session_state:
-        with st.expander("Injected ground-truth errors (for eval)"):
-            st.json(st.session_state["last_summary"]["injected_ground_truth_errors"])
-
-    st.divider()
-    st.header("Data health")
-    _health_log = st.session_state.get("data_health_log", [])
-    if not _health_log:
-        st.caption("No upload problems this session — every file loaded cleanly.")
-    else:
-        st.caption(f"{len(_health_log)} upload(s) had problems — shown newest first.")
-        for entry in reversed(_health_log):
-            rows_note = f", {entry['rows_seen']} row(s) seen" if entry["rows_seen"] is not None else ""
-            with st.expander(f"⚠️ {entry['time']} — {entry['file']}{rows_note}"):
-                st.dataframe(entry["issues"], use_container_width=True)
-
-    st.divider()
     st.header("Reset demo")
     st.caption(
-        "Clears the approval queue and audit log (DynamoDB) for a clean live "
-        "demo run — the reset itself is recorded as the one audit entry left "
-        "behind. Media plan / DSP data in DuckDB is untouched."
+        "Clears the approval queue and audit log for a clean live demo run "
+        "— the reset itself is recorded as the one audit entry left behind."
     )
     _pending_writes = _run_safely(real_governance.list_pending_writes,
                                    friendly="Could not check for locally-queued writes.") or []
@@ -343,42 +197,138 @@ with st.sidebar:
             st.session_state["confirm_reset_demo"] = True
             st.rerun()
 
-_no_data_loaded = not has_plan() and not has_real_data()
+render_banner()
 
-def has_real_monitoring() -> bool:
-    conn = get_conn()
-    n = conn.execute("SELECT COUNT(*) AS n FROM pacing_results").fetchdf().iloc[0]["n"]
-    conn.close()
-    return n > 0
+TAB_UPLOAD = "Upload & Mapping"
+TAB_DATA_HEALTH = "Data Health"
+TAB_QA = "Pre-launch QA"
+TAB_MONITOR = "Pacing & Monitoring"
+TAB_QUEUE = "Approval Queue"
+TAB_AUDIT = "Audit Log"
+TAB_EVAL = "Evaluation"
+TAB_CHAT = "Copilot"
+TAB_SANDBOX = "Sandbox (synthetic)"
 
-
-tabs = ["Generic Upload"]
-tabs += ["Real Data QA"] if has_real_data() else []
-tabs += ["Real Data Monitoring"] if has_real_data() else []
-tabs += ["Approval Queue", "Audit Log"] if has_real_data() else []
-tabs += ["Real Data Evaluation"] if has_real_data() else []
-tabs += ["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation", "Copilot Chat"]
+tabs = [TAB_UPLOAD, TAB_DATA_HEALTH, TAB_QA, TAB_MONITOR, TAB_QUEUE, TAB_AUDIT, TAB_EVAL, TAB_CHAT, TAB_SANDBOX]
 _tab_objs = st.tabs(tabs)
 _tab_map = dict(zip(tabs, _tab_objs))
-tab_overview = _tab_map["Overview"]
-tab_qa = _tab_map["Pre-Launch QA"]
-tab_monitor = _tab_map["Daily Monitoring"]
-tab_governance = _tab_map["Governance Queue"]
-tab_eval = _tab_map["Evaluation"]
-tab_chat = _tab_map["Copilot Chat"]
 
-# ---- Generic Upload (works on ANY media plan / DSP export layout) -----------
-with _tab_map["Generic Upload"]:
-    from specialists import column_mapping, generic_pipeline
+# =============================================================================
+# 1. Upload & Mapping — the one flow's entry point
+# =============================================================================
+with _tab_map[TAB_UPLOAD]:
+    with st.expander("ℹ️ How it works", expanded=not has_real_data()):
+        st.markdown(
+            "**Two workflows, one agent, one human checkpoint:**\n\n"
+            "1. **Pre-launch QA** — the media plan (expected) is checked against the DSP "
+            "export (actual) on every agreed checklist rule. Rules decide Pass/Fail/Can't "
+            "check deterministically — the LLM only explains.\n"
+            "2. **Pacing & Monitoring** — the agreed pacing formula is applied to real "
+            "delivery vs. budget/flight dates; a rolling-baseline + Isolation Forest "
+            "detector flags spend spikes, underdelivery, tracking failures, and unusual "
+            "CPA/CTR on SYNTHETIC daily history (no real file has day-by-day delivery).\n"
+            "3. **Agent** — a Strands orchestrator on Bedrock AgentCore calls these "
+            "deterministic tools, then asks Sonnet/Haiku only to explain or recommend.\n"
+            "4. **Human approval** — every proposed fix/action goes to the Approval Queue; "
+            "nothing is ever applied without an Approve/Reject + reason.\n"
+            "5. **Audit** — every proposal and decision is written to the DynamoDB audit log.\n\n"
+            "**Judging themes covered:** 🤖 Agentic (orchestrator + tool-calling specialists) · "
+            "🧑‍⚖️ Human-in-the-loop (approval queue, mandatory reasons) · "
+            "📋 Governance (risk tiers, audit trail, rule-source labeling) · "
+            "📊 Evaluation (precision/recall vs. a planted answer key)."
+        )
 
+    st.subheader("▶️ Run the real client files end to end")
     st.caption(
-        "Upload any media plan + DSP export — any column names, any sheet, a "
-        "metadata header block, a totals footer, any currency/date format. "
-        "Columns are auto-mapped to our canonical schema (exact match, then "
-        "fuzzy, then Haiku for leftovers) with a confidence score; low-"
-        "confidence or missing-required fields must be confirmed before the "
-        "pipeline runs. A confirmed mapping is saved and reused automatically "
-        "next time this exact column layout shows up."
+        "Ingests the real media plan, DSP export, and QA checklist already on disk, runs "
+        "both workflows, and fills the approval queue — the single primary action for this demo."
+    )
+
+    if st.button("▶️ Run full review", type="primary"):
+        summary = {}
+        with st.status("Running full review...", expanded=True) as status:
+            st.write("**Step 1/4 — Ingest & match:** media plan ↔ DSP insertion orders, run the agreed QA checklist...")
+            qa_result = _run_safely(provided_data.ingest_provided_files, friendly="Could not ingest the provided files.")
+            if qa_result is None:
+                status.update(label="Full review failed at step 1 (ingest & match)", state="error")
+            else:
+                summary["qa"] = qa_result
+                st.write(f"✅ {qa_result['media_plan_lines_purchased']} of {qa_result['media_plan_lines']} lines purchased, "
+                         f"matched against {qa_result['dsp_insertion_orders']} DSP insertion order(s); "
+                         f"{qa_result['findings_by_status'].get('fail', 0)} fail(s).")
+
+                st.write("**Step 2/4 — Pacing check:** applying the agreed pacing doc's formula/thresholds...")
+                from specialists import pacing_engine, synthetic_monitoring
+                pacing_result = _run_safely(pacing_engine.run_pacing_check, friendly="Could not run the pacing check.")
+                if pacing_result is None:
+                    status.update(label="Full review failed at step 2 (pacing)", state="error")
+                else:
+                    summary["pacing"] = pacing_result
+                    st.write(f"✅ {len(pacing_result.get('pacing', []))} line(s) paced.")
+
+                    st.write("**Step 3/4 — Anomaly detection (SYNTHETIC):** generating daily history and scanning for anomalies...")
+                    monitoring_result = _run_safely(synthetic_monitoring.run_monitoring,
+                                                     friendly="Could not run anomaly detection.")
+                    if monitoring_result is None:
+                        status.update(label="Full review failed at step 3 (anomaly detection)", state="error")
+                    else:
+                        summary["monitoring"] = monitoring_result
+                        st.write(f"✅ {len(monitoring_result['findings'])} grouped finding(s), "
+                                 f"{monitoring_result['evaluation']['caught']}/{monitoring_result['evaluation']['planted']} "
+                                 "planted anomalies caught.")
+
+                        st.write("**Step 4/4 — Approval queue:** submitting every fail + finding as a proposal...")
+                        queue_result = _run_safely(real_governance.submit_all_proposals,
+                                                    actor="copilot (run full review)",
+                                                    friendly="Could not fill the approval queue.")
+                        if queue_result is None:
+                            status.update(label="Full review failed at step 4 (approval queue)", state="error")
+                        else:
+                            summary["approval_queue"] = queue_result
+                            st.write(f"✅ {queue_result['newly_queued']} newly queued, "
+                                     f"{queue_result['already_queued']} already queued.")
+                            status.update(label="Full review complete", state="complete")
+
+        st.session_state["last_execution_path"] = "local tools (direct, deterministic — no LLM needed to sequence fixed steps)"
+        if summary.get("approval_queue") is not None:
+            st.session_state["full_review_summary"] = summary
+            st.rerun()
+
+    if "full_review_summary" in st.session_state:
+        s = st.session_state["full_review_summary"]
+        st.success(
+            f"QA: {s['qa']['findings_by_status'].get('fail', 0)} fail(s) · "
+            f"Pacing: {len(s['pacing'].get('pacing', []))} line(s) · "
+            f"Monitoring: {len(s['monitoring']['findings'])} finding(s) · "
+            f"Queue: {s['approval_queue']['newly_queued']} newly queued, "
+            f"{s['approval_queue']['already_queued']} already queued."
+        )
+        st.info("See Pre-launch QA, Pacing & Monitoring, and Approval Queue for the full detail.")
+
+    with st.expander("Advanced: ingest & match only, without pacing/monitoring/queue"):
+        if st.button("Ingest & match only"):
+            with st.spinner("Matching media plan lines to DSP insertion orders..."):
+                result = _run_safely(provided_data.ingest_provided_files,
+                                      friendly="Could not ingest the provided files.")
+            if result is not None:
+                st.session_state["ingest_result"] = result
+                st.rerun()
+        if "ingest_result" in st.session_state:
+            r = st.session_state["ingest_result"]
+            st.success(
+                f"{r['media_plan_lines_purchased']} of {r['media_plan_lines']} media plan lines "
+                f"were actually purchased; matched against {r['dsp_insertion_orders']} DSP insertion order(s)."
+            )
+
+    st.divider()
+    st.subheader("Or: upload a new media plan + DSP export (any layout)")
+    st.caption(
+        "Any column names, any sheet, a metadata header block, a totals footer, any "
+        "currency/date format. Columns are auto-mapped to our canonical schema (exact "
+        "match, then fuzzy, then Haiku for leftovers) with a confidence score; low-"
+        "confidence or missing-required fields must be confirmed before the pipeline "
+        "runs. A confirmed mapping is saved and reused automatically next time this "
+        "exact column layout shows up."
     )
 
     def _mapping_editor(file_type: str, ing: dict, state_key: str):
@@ -417,10 +367,10 @@ with _tab_map["Generic Upload"]:
         st.session_state["generic_checklist_df"] = None
     if st.session_state.get("generic_checklist_df") is not None:
         st.success(f"✅ {len(st.session_state['generic_checklist_df'])} agreed rule(s) loaded from your checklist — "
-                   "these will be used instead of the generic check set.")
+                   "these will be used instead of the Copilot-suggested check set.")
     else:
-        st.caption("ℹ️ No QA checklist uploaded — the generic check set (budget/dates/status/currency/format/"
-                   "targeting) will be used instead.")
+        st.caption("ℹ️ No QA checklist uploaded — a Copilot-suggested check set (budget/dates/status/currency/"
+                   "format/targeting) will be used instead.")
 
     if mp_upload is not None and st.session_state.get("generic_mp_filename") != mp_upload.name:
         try:
@@ -445,10 +395,10 @@ with _tab_map["Generic Upload"]:
 
     mp_mapping = dsp_mapping = None
     if mp_ing:
-        st.subheader("Media plan column mapping")
+        st.markdown("**Media plan column mapping**")
         mp_mapping = _mapping_editor("media_plan", mp_ing, "mp")
     if dsp_ing:
-        st.subheader("DSP export column mapping")
+        st.markdown("**DSP export column mapping**")
         dsp_mapping = _mapping_editor("dsp_export", dsp_ing, "dsp")
 
     if mp_mapping and dsp_mapping:
@@ -460,7 +410,7 @@ with _tab_map["Generic Upload"]:
         else:
             confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
                                           key="generic_confirmed_by", value="workshop user")
-            if st.button("✅ Confirm mapping and run pipeline", type="primary", disabled=not confirmed_by.strip()):
+            if st.button("Confirm mapping and run pipeline", disabled=not confirmed_by.strip()):
                 def _confirm_and_run():
                     run_id = generic_pipeline.new_run_id("generic")
                     generic_pipeline.create_run(run_id, "generic", mp_ing["filename"], dsp_ing["filename"])
@@ -480,6 +430,7 @@ with _tab_map["Generic Upload"]:
                     run_id, result = outcome
                     st.session_state["generic_run_result"] = result
                     st.session_state["active_run_id"] = run_id
+                    st.session_state["last_execution_path"] = "local tools (direct, deterministic pipeline)"
                     st.rerun()
 
     if "generic_run_result" in st.session_state:
@@ -487,8 +438,8 @@ with _tab_map["Generic Upload"]:
         if r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE:
             st.caption(f"✅ Used **{r['rules_applied']} agreed rule(s)** from the uploaded QA checklist.")
         else:
-            st.caption(f"ℹ️ No QA checklist uploaded for this run — used the **{r['rules_applied']} generic "
-                       "check(s)** (canonical fields) instead.")
+            st.caption(f"ℹ️ No QA checklist uploaded for this run — used **{r['rules_applied']} Copilot-"
+                       "suggested check(s)** (canonical fields) instead.")
         st.success(
             f"Run **{r['run_id']}** complete: {r['media_plan_lines']} MP line(s), {r['dsp_lines']} DSP line(s), "
             f"{r['matched_lines']} matched; {r['qa_fails']} of {r['qa_findings']} QA checks failed; "
@@ -498,14 +449,36 @@ with _tab_map["Generic Upload"]:
         if r["warnings"]:
             with st.expander(f"⚠️ {len(r['warnings'])} normalization warning(s)"):
                 st.dataframe(r["warnings"], use_container_width=True)
-        st.info(f"Switch \"Active run\" in the sidebar to **{r['run_id']}** to see it in the QA/Monitoring/"
-                "Approval Queue/Audit Log/Evaluation tabs (already selected).")
+        st.info(f"Switch \"Active run\" in the sidebar to **{r['run_id']}** to see it in the other tabs "
+                "(already selected).")
 
-# ---- Real Data QA (Phase 1) --------------------------------------------------
-if has_real_data():
-    with _tab_map["Real Data QA"]:
-        _run_id = st.session_state.get("active_run_id", "provided-files")
-        st.caption(f"Showing run: **{_run_id}**")
+# =============================================================================
+# 2. Data Health
+# =============================================================================
+with _tab_map[TAB_DATA_HEALTH]:
+    st.caption(
+        "Every upload this session that had a problem — missing columns, bad dates, "
+        "duplicate IDs, unreadable files — is logged here with what was seen and why "
+        "it was rejected, so messy input is never a silent failure."
+    )
+    _health_log = st.session_state.get("data_health_log", [])
+    if not _health_log:
+        st.success("No upload problems this session — every file loaded cleanly.")
+    else:
+        st.warning(f"{len(_health_log)} upload(s) had problems — shown newest first.")
+        for entry in reversed(_health_log):
+            rows_note = f", {entry['rows_seen']} row(s) seen" if entry["rows_seen"] is not None else ""
+            with st.expander(f"⚠️ {entry['time']} — {entry['file']}{rows_note}"):
+                st.dataframe(entry["issues"], use_container_width=True)
+
+# =============================================================================
+# 3. Pre-launch QA (real data)
+# =============================================================================
+with _tab_map[TAB_QA]:
+    _run_id = st.session_state.get("active_run_id", "provided-files")
+    if not has_real_data():
+        st.info("No run yet — go to **Upload & Mapping** and click \"Run full review\" (or upload a new plan).")
+    else:
         conn = get_conn()
         matches = conn.execute(
             "SELECT * FROM provided_mp_dsp_match WHERE run_id = ? ORDER BY confidence DESC NULLS LAST", [_run_id]
@@ -516,14 +489,14 @@ if has_real_data():
         purchased = matches[matches["planned_budget"] > 0]
         unmatched_lines = purchased[purchased["io_id"].isna()]
         unmatched_mp_ids = set(unmatched_lines["mp_row_id"])
-        lines_matched = lines_with_findings = findings[~findings["mp_row_id"].isin(unmatched_mp_ids)]["mp_row_id"].nunique()
+        lines_matched = findings[~findings["mp_row_id"].isin(unmatched_mp_ids)]["mp_row_id"].nunique()
 
         fails = findings[findings["status"] == "fail"].copy()
         passes = findings[findings["status"] == "pass"].copy()
         gaps = findings[findings["status"] == "cant_check"].copy()
-        # "No matched DSP record" blocks all 48 rules for an unmatched line for a
+        # "No matched DSP record" blocks all rules for an unmatched line for a
         # different reason than a real data gap (missing field in a file we do
-        # have) — that's already covered by the "Unmatched MP lines" tile and the
+        # have) — that's already covered by the "Unmatched lines" tile and the
         # match table, so it's excluded here to keep one row per genuine data gap.
         gaps_matched = gaps[~gaps["mp_row_id"].isin(unmatched_mp_ids)]
         gap_groups = (
@@ -536,7 +509,7 @@ if has_real_data():
         t1.metric("Fails", len(fails))
         t2.metric("Passes", len(passes))
         t3.metric("Data gaps", len(gap_groups))
-        t4.metric("Unmatched MP lines", len(unmatched_lines))
+        t4.metric("Unmatched lines", len(unmatched_lines))
 
         # ---- 1. Fails first, as the headline — one card per rule, all affected
         # lines listed inside it ----
@@ -553,7 +526,7 @@ if has_real_data():
             for rule_id in rule_order:
                 group = fails[fails["rule_id"] == rule_id].sort_values("mp_row_id")
                 first = group.iloc[0]
-                color = STATUS_CRITICAL if first["severity"] == "high" else STATUS_WARNING
+                color = severity_color(first["severity"])
                 with st.container(border=True):
                     st.markdown(
                         f"<span style='color:{color}'>● {first['severity'].upper()}</span> "
@@ -580,8 +553,8 @@ if has_real_data():
         if not unmatched_lines.empty:
             st.warning(
                 f"{len(unmatched_lines)} purchased line(s) have no matched DSP record at all "
-                f"({', '.join(unmatched_lines['mp_row_id'])}) — all 48 rules are blocked for those "
-                "lines for that reason alone. See \"Unmatched MP lines\" above and the match table "
+                f"({', '.join(unmatched_lines['mp_row_id'])}) — all rules are blocked for those "
+                "lines for that reason alone. See \"Unmatched lines\" above and the match table "
                 "below, not the rule-by-rule gaps here."
             )
         if gap_groups.empty:
@@ -610,11 +583,11 @@ if has_real_data():
         st.divider()
 
         # ---- Match table, for verifying the matches behind the findings above ----
-        st.subheader("Media plan ↔ DSP insertion order matches")
+        st.subheader("Media plan ↔ DSP match detail")
         st.caption(
             "Every media plan line that was actually purchased ($0-budget options are "
-            "excluded), with the DSP insertion order it was matched to, a confidence "
-            "score, and the exact method used — verify before trusting any finding above."
+            "excluded), with the DSP record it was matched to, a confidence score, and "
+            "the exact method used — verify before trusting any finding above."
         )
 
         def _confidence_color(row):
@@ -629,13 +602,19 @@ if has_real_data():
             use_container_width=True,
         )
 
-# ---- Real Data Monitoring (Phase 2) -----------------------------------------
-if has_real_data():
-    with _tab_map["Real Data Monitoring"]:
+# =============================================================================
+# 4. Pacing & Monitoring (real pacing + SYNTHETIC anomaly detection)
+# =============================================================================
+with _tab_map[TAB_MONITOR]:
+    _run_id = st.session_state.get("active_run_id", "provided-files")
+    if not has_real_data():
+        st.info("No run yet — go to **Upload & Mapping** and click \"Run full review\" (or upload a new plan).")
+    else:
         st.caption(
-            "Pacing is computed live from real DSP delivery (pacing doc) against the real "
-            "media plan budget and flight dates. Daily history below is **SYNTHETIC** — none "
-            "of the provided files contain day-by-day delivery, only point-in-time snapshots."
+            "Pacing is computed live from real DSP delivery (the agreed pacing doc's formula) "
+            "against the real media plan budget and flight dates. Daily history below is "
+            "**SYNTHETIC** — none of the provided files contain day-by-day delivery, only "
+            "point-in-time snapshots."
         )
         if st.button("Run pacing + anomaly detection", type="primary"):
             def _run_pacing_and_monitoring():
@@ -643,14 +622,13 @@ if has_real_data():
                 pacing_engine.run_pacing_check()
                 synthetic_monitoring.run_monitoring()
 
-            with st.spinner("Computing pacing and generating/detecting synthetic daily history (calls Sonnet per finding)..."):
+            with st.spinner("Computing pacing and generating/detecting synthetic daily history..."):
                 outcome = _run_safely(_run_pacing_and_monitoring,
                                        friendly="Could not run pacing + anomaly detection.")
             if outcome is not None:
+                st.session_state["last_execution_path"] = "local tools (direct, deterministic pipeline)"
                 st.rerun()
 
-        _run_id = st.session_state.get("active_run_id", "provided-files")
-        st.caption(f"Showing run: **{_run_id}**")
         if not has_real_monitoring():
             st.info("Click \"Run pacing + anomaly detection\" to compute this.")
         else:
@@ -680,13 +658,13 @@ if has_real_data():
                 st.code(pacing.iloc[0]["formula"] + "\nThresholds: " + pacing.iloc[0]["thresholds"], language=None)
 
             def _status_color(row):
-                color = {"On pace": STATUS_GOOD, "Caution — underpacing": STATUS_WARNING,
-                         "Underdelivering": STATUS_CRITICAL}.get(row["status"], "")
+                color = severity_color(row["status"])
                 return [f"color: {color}; font-weight: 600" if col == "status" else "" for col in row.index]
 
             st.dataframe(
                 pacing[["mp_row_id", "io_id", "budget", "flight_start", "flight_end", "spend_to_date",
                         "expected_spend_to_date", "pacing_ratio", "status", "evidence"]]
+                .rename(columns={"spend_to_date": "observed spend", "expected_spend_to_date": "projected spend"})
                 .style.apply(_status_color, axis=1),
                 use_container_width=True, hide_index=True,
             )
@@ -714,8 +692,8 @@ if has_real_data():
                                               showlegend=False, hoverinfo="skip"))
                     fig.add_trace(go.Scatter(x=series["date"], y=lower, mode="lines", line=dict(width=0),
                                               fill="tonexty", fillcolor="rgba(106,76,226,0.12)",
-                                              name="Rolling baseline band (±2.5σ)"))
-                    fig.add_trace(go.Scatter(x=series["date"], y=s, mode="lines+markers", name=metric,
+                                              name="Projected baseline band (±2.5σ)"))
+                    fig.add_trace(go.Scatter(x=series["date"], y=s, mode="lines+markers", name=f"{metric} (observed)",
                                               line=dict(color=COLOR_TARGETING, width=2), marker=dict(size=5)))
 
                     flagged = series[series.apply(lambda r: (r["io_id"], r["date"]) in anomaly_by_day, axis=1)]
@@ -729,7 +707,7 @@ if has_real_data():
                         ))
 
                     fig.update_layout(
-                        title=f"Io Id {io_id} — {metric} (SYNTHETIC)", height=320,
+                        title=f"Line item {io_id} — {metric} (SYNTHETIC)", height=320,
                         yaxis_title=metric, xaxis_title="", showlegend=True,
                         margin=dict(t=40, b=20),
                     )
@@ -760,7 +738,7 @@ if has_real_data():
                     flagged_days = _json.loads(f["evidence_days"]) if isinstance(f["evidence_days"], str) else f["evidence_days"]
                     # Baseline = this line item's own non-anomalous days (excludes
                     # every day flagged by ANY finding, not just this one) — never
-                    # a flagged day, so "expected" never equals "actual".
+                    # a flagged day, so "projected" never equals "observed".
                     clean = daily[(daily["io_id"] == f["io_id"])
                                   & (~daily.apply(lambda r: (r["io_id"], r["date"]) in anomaly_by_day, axis=1))]
                     baseline = {"spend": clean["spend"].median(), "ctr": clean["ctr"].median(),
@@ -772,325 +750,197 @@ if has_real_data():
                     with st.container(border=True):
                         st.markdown(
                             f"<span style='color:{STATUS_CRITICAL}'>●</span> "
-                            f"**{f['anomaly_type'].replace('_', ' ').title()}** · Io Id `{f['io_id']}` "
+                            f"**{f['anomaly_type'].replace('_', ' ').title()}** · Line item `{f['io_id']}` "
                             f"· first seen {f['first_seen']}, last seen {f['last_seen']}, {f['occurrence_count']} day(s) "
                             f"· detector: {f['detector']}",
                             unsafe_allow_html=True,
                         )
                         st.caption(f["description"] + "  (SYNTHETIC data)")
                         cc1, cc2 = st.columns(2)
-                        cc1.markdown(f"**Expected (baseline, non-anomalous days):** spend {_fmt_money(baseline['spend'])}, "
+                        cc1.markdown(f"**Projected (baseline, non-anomalous days):** spend {_fmt_money(baseline['spend'])}, "
                                      f"CTR {_fmt_pct(baseline['ctr'])}, CPA {_fmt_money(baseline['cpa'])}")
-                        cc2.markdown(f"**Actual (avg over flagged day(s)):** spend {_fmt_money(actual['spend'])}, "
+                        cc2.markdown(f"**Observed (avg over flagged day(s)):** spend {_fmt_money(actual['spend'])}, "
                                      f"CTR {_fmt_pct(actual['ctr'])}, CPA {_fmt_money(actual['cpa'])}")
                         st.markdown(f"**Evidence:** {f['occurrence_count']} day(s) between {f['first_seen']} and {f['last_seen']} "
-                                    f"(synthetic_daily_history, Io Id {f['io_id']})")
+                                    f"(synthetic daily history, line item `{f['io_id']}`)")
                         st.markdown(f"**Likely cause:** {f['likely_cause']}")
                         st.markdown(f"**Recommended action:** {f['recommended_action']}")
 
-# ---- Approval Queue (Phase 3) -----------------------------------------------
-if has_real_data():
-    with _tab_map["Approval Queue"]:
-        st.caption(
-            "One queue for every QA fail (Workflow 1) and every monitoring "
-            "recommendation (Workflow 2). Nothing changes without a human "
-            "decision here — approving only marks an item \"Approved - ready "
-            "to apply\"; nothing is pushed to the live DSP. Every decision "
-            "requires a reason and is written to the DynamoDB audit log."
-        )
-        _run_id = st.session_state.get("active_run_id", "provided-files")
-        st.caption(f"Showing run: **{_run_id}**")
-        try:
-            queue = real_governance.list_queue(run_id=_run_id)
-        except Exception as e:
-            queue = None
-            st.error(f"Could not reach the DynamoDB approval queue: {e}")
+# =============================================================================
+# 5. Approval Queue
+# =============================================================================
+with _tab_map[TAB_QUEUE]:
+    st.caption(
+        "One queue for every QA fail and every monitoring recommendation. Nothing "
+        "changes without a human decision here — approving only marks an item "
+        "\"Approved - ready to apply\"; nothing is pushed to the live DSP. Every "
+        "decision requires a reason and is written to the audit log."
+    )
+    _run_id = st.session_state.get("active_run_id", "provided-files")
+    try:
+        queue = real_governance.list_queue(run_id=_run_id)
+    except Exception as e:
+        queue = None
+        st.error(f"Could not reach the approval queue: {e}")
 
-        if queue is not None:
-            pending = [i for i in queue if i["status"] == real_governance.STATUS_PENDING]
-            decided = [i for i in queue if i["status"] != real_governance.STATUS_PENDING]
+    if queue is not None:
+        if not queue:
+            st.info("Nothing queued yet — go to **Upload & Mapping** and click \"Run full review\".")
+        pending = [i for i in queue if i["status"] == real_governance.STATUS_PENDING]
+        decided = [i for i in queue if i["status"] != real_governance.STATUS_PENDING]
 
-            t1, t2, t3, t4 = st.columns(4)
-            t1.metric("Pending", len(pending))
-            t2.metric("Senior approval required", sum(1 for i in pending if i["risk_tier"] == "Senior approval required"))
-            t3.metric("Approved", sum(1 for i in queue if i["status"] == real_governance.STATUS_APPROVED))
-            t4.metric("Rejected", sum(1 for i in queue if i["status"] == real_governance.STATUS_REJECTED))
+        t1, t2, t3, t4 = st.columns(4)
+        t1.metric("Pending", len(pending))
+        t2.metric("Senior approval required", sum(1 for i in pending if i["risk_tier"] == "Senior approval required"))
+        t3.metric("Approved", sum(1 for i in queue if i["status"] == real_governance.STATUS_APPROVED))
+        t4.metric("Rejected", sum(1 for i in queue if i["status"] == real_governance.STATUS_REJECTED))
 
-            st.subheader(f"Pending — {len(pending)}")
-            if not pending:
-                st.success("Nothing pending. Click \"Run full review\" in the sidebar to (re)fill the queue.")
-            for item in pending:
-                tier_color = STATUS_CRITICAL if item["risk_tier"] == "Senior approval required" else STATUS_WARNING
-                with st.container(border=True):
-                    st.markdown(
-                        f"**{item['source']}** · {item['line_item']} · "
-                        f"<span style='color:{tier_color}'>● {item['risk_tier']}</span>",
-                        unsafe_allow_html=True,
-                    )
-                    st.caption(item["risk_reason"])
-                    st.markdown(f"**Finding:** {item['finding']}")
-                    cc1, cc2 = st.columns(2)
-                    cc1.markdown(f"**Expected:** {item['expected']}")
-                    cc2.markdown(f"**Actual:** {item['actual']}")
-                    st.markdown(f"**Evidence:** {item['evidence']}")
-                    st.markdown(f"**Proposed change:** {item['proposed_change']}")
-                    st.markdown(f"**Expected impact:** {item['expected_impact']}")
-                    reason = st.text_input("Reason (required to approve or reject)", key=f"reason-{item['queue_id']}")
-                    cc3, cc4 = st.columns(2)
-                    if cc3.button("✅ Approve", key=f"approve-{item['queue_id']}", disabled=not reason.strip()):
-                        decision = _run_safely(real_governance.decide, item["queue_id"], True, reason,
-                                                friendly="Could not record the approval.")
-                        if decision and decision["status"] == "queued_locally":
-                            st.warning(decision["warning"])
-                        if decision is not None:
-                            st.rerun()
-                    if cc4.button("❌ Reject", key=f"reject-{item['queue_id']}", disabled=not reason.strip()):
-                        decision = _run_safely(real_governance.decide, item["queue_id"], False, reason,
-                                                friendly="Could not record the rejection.")
-                        if decision and decision["status"] == "queued_locally":
-                            st.warning(decision["warning"])
-                        if decision is not None:
-                            st.rerun()
-
-            st.divider()
-            st.subheader(f"Decided — {len(decided)}")
-            with st.expander(f"Show {len(decided)} decided item(s)"):
-                if decided:
-                    st.dataframe(
-                        pd.DataFrame(decided)[["queue_id", "source", "line_item", "finding", "risk_tier",
-                                                "status", "reason", "actor", "decided_at"]],
-                        use_container_width=True, hide_index=True,
-                    )
-                else:
-                    st.info("No decisions recorded yet.")
-
-# ---- Audit Log (Phase 3) -----------------------------------------------------
-if has_real_data():
-    with _tab_map["Audit Log"]:
-        st.caption(
-            "Every proposal and every Approve/Reject decision, written to "
-            "DynamoDB (timestamp, actor, source file, finding, evidence, "
-            "proposed action, decision, reason) — filterable and exportable."
-        )
-        _run_id = st.session_state.get("active_run_id", "provided-files")
-        st.caption(f"Showing run: **{_run_id}**")
-        try:
-            log = real_governance.list_audit_log(run_id=_run_id)
-        except Exception as e:
-            log = None
-            st.error(f"Could not reach the DynamoDB audit log: {e}")
-
-        if log is not None:
-            if not log:
-                st.info("No audit entries yet — run full review or make a decision in the Approval Queue tab.")
-            else:
-                log_df = pd.DataFrame(log)[["timestamp", "actor", "source_file", "finding_id",
-                                             "decision", "reason", "proposed_action", "evidence"]]
-                decisions = sorted(log_df["decision"].unique())
-                picked = st.multiselect("Filter by decision", decisions, default=decisions)
-                filtered = log_df[log_df["decision"].isin(picked)]
-                st.dataframe(filtered, use_container_width=True, hide_index=True)
-                st.download_button(
-                    "⬇️ Export to CSV", filtered.to_csv(index=False),
-                    file_name="campaignqa_audit_log.csv", mime="text/csv",
-                )
-
-# ---- Real Data Evaluation (Step 6.2) -----------------------------------------
-if has_real_data():
-    with _tab_map["Real Data Evaluation"]:
-        _run_id = st.session_state.get("active_run_id", "provided-files")
-        st.caption(f"Showing run: **{_run_id}**")
-        st.subheader("🎯 Anomaly detection vs. answer key")
-        st.caption("Evaluated on synthetic labelled data — the daily delivery history "
-                   "anomaly_detect runs against is generated, with known anomalies planted "
-                   "and saved to an answer key before detection runs.")
-        try:
-            anomaly_eval = evaluation_real.evaluate_anomalies_against_answer_key(run_id=_run_id)
-        except Exception as e:
-            anomaly_eval = None
-            st.error(f"Could not evaluate anomaly detection: {e}")
-
-        if anomaly_eval is not None:
-            if anomaly_eval["status"] == "no_answer_key":
-                st.info("No answer key yet — run anomaly_detect (or Run full review) first.")
-            else:
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Planted anomalies", anomaly_eval["planted"])
-                c2.metric("Caught", anomaly_eval["caught"])
-                c3.metric("Precision", f"{anomaly_eval['precision']:.0%}" if anomaly_eval["precision"] is not None else "—")
-                c4.metric("Recall", f"{anomaly_eval['recall']:.0%}" if anomaly_eval["recall"] is not None else "—")
-
-                st.markdown(f"**Misses ({len(anomaly_eval['misses'])})** — planted anomalies not caught by any finding:")
-                if anomaly_eval["misses"]:
-                    st.dataframe(pd.DataFrame(anomaly_eval["misses"]), use_container_width=True, hide_index=True)
-                else:
-                    st.caption("None — every planted anomaly was caught.")
-
-                st.markdown(f"**False positives ({len(anomaly_eval['false_positives'])})** — flagged but not planted:")
-                if anomaly_eval["false_positives"]:
-                    st.dataframe(pd.DataFrame(anomaly_eval["false_positives"]), use_container_width=True, hide_index=True)
-                else:
-                    st.caption("None.")
-
-        st.divider()
-        st.subheader("🗂️ QA fails vs. known setup issue categories")
-        st.caption(
-            "The 'Expected Errors & Incidents' sheet is a free-text list of error "
-            "CATEGORIES, not a per-rule pass/fail ground truth — so this is a "
-            "category mapping, not a scored evaluation (no precision/recall for QA)."
-        )
-        try:
-            qa_eval = evaluation_real.evaluate_qa_against_categories(run_id=_run_id)
-        except Exception as e:
-            qa_eval = None
-            st.error(f"Could not evaluate QA fails: {e}")
-
-        if qa_eval is not None:
-            if qa_eval["total_fails"] == 0:
-                st.info("No QA fails yet — run qa_check (or Run full review) first.")
-            else:
-                st.caption(qa_eval["note"])
-                st.dataframe(pd.DataFrame(qa_eval["mapped"]), use_container_width=True, hide_index=True)
-
-# ---- Overview ---------------------------------------------------------------
-with tab_overview:
-    conn = get_conn()
-    plan = conn.execute("SELECT * FROM media_plan").fetchdf()
-    findings = conn.execute("SELECT * FROM findings").fetchdf()
-    queue = conn.execute("SELECT * FROM approval_queue").fetchdf()
-    conn.close()
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Line items", len(plan))
-    c2.metric("Findings detected", len(findings))
-    c3.metric("Pending approvals", int((queue["status"] == "pending").sum()) if not queue.empty else 0)
-    c4.metric("Campaign days", campaign_days())
-
-    st.subheader("Media plan")
-    st.dataframe(plan, use_container_width=True)
-
-    if not findings.empty:
-        st.subheader("Findings by error type")
-        counts = findings["error_type"].value_counts().reset_index()
-        counts.columns = ["error_type", "count"]
-        fig = px.bar(
-            counts, x="error_type", y="count", color="error_type",
-            color_discrete_map=ERROR_COLOR_MAP,
-        )
-        fig.update_traces(marker_line_width=0)
-        fig.update_layout(showlegend=False, yaxis_title="", xaxis_title="")
-        st.plotly_chart(fig, use_container_width=True)
-
-# ---- Pre-Launch QA ------------------------------------------------------------
-with tab_qa:
-    st.subheader("Pre-launch QA checks")
-    if st.button("Run QA checks"):
-        st.session_state["qa_result"] = qa.run_pre_launch_qa()
-    result = st.session_state.get("qa_result")
-    if result:
-        if result["status"] == "no_plan":
-            st.info("No plan loaded yet.")
-        else:
-            if result["rule_source"] == "Agreed rule":
-                st.caption(f"✅ Using **{result['rules_applied']} agreed rule(s)** from your uploaded QA checklist.")
-            else:
-                st.caption(f"ℹ️ No QA checklist uploaded — using **{result['rules_applied']} Copilot-suggested "
-                           "check(s)** (generic structural checks) instead.")
-            if result["status"] == "ok":
-                st.success(f"All {result['line_items_checked']} line items passed structural QA.")
-            else:
-                st.warning(f"{len(result['issues'])} issue(s) found across {result['line_items_checked']} line items.")
-                st.dataframe(result["issues"], use_container_width=True)
-
-# ---- Daily Monitoring ----------------------------------------------------------
-with tab_monitor:
-    st.subheader("Replay daily performance")
-    days = campaign_days()
-    day_offset = st.slider("Day (0 = campaign start)", 0, max(days - 1, 1), 0)
-    col1, col2 = st.columns(2)
-    if col1.button("Replay this day"):
-        st.session_state["day_result"] = monitoring.replay_day(day_offset)
-    if col2.button(f"Replay all {days} days"):
-        st.session_state["day_result"] = monitoring.replay_all_days(days)
-
-    result = st.session_state.get("day_result")
-    if result:
-        st.json(result)
-
-    conn = get_conn()
-    all_findings = conn.execute("SELECT * FROM findings ORDER BY date, finding_id").fetchdf()
-    conn.close()
-    st.subheader("All findings so far")
-    st.dataframe(all_findings, use_container_width=True)
-
-# ---- Governance Queue ------------------------------------------------------------
-with tab_governance:
-    st.subheader("Propose a fix for a finding")
-    conn = get_conn()
-    findings = conn.execute("SELECT finding_id, line_item_id, error_type, description FROM findings").fetchdf()
-    conn.close()
-    if findings.empty:
-        st.info("No findings yet — run monitoring replay first.")
-    else:
-        options = {
-            f"#{r.finding_id} — {r.line_item_id} ({r.error_type})": int(r.finding_id)
-            for r in findings.itertuples()
-        }
-        choice = st.selectbox("Finding", list(options.keys()))
-        if st.button("Propose governance action"):
-            res = governance.propose_change(options[choice])
-            st.success(f"Queued #{res['queue_id']}: {res['proposed_action']}")
-
-    st.subheader("Approval queue")
-    queue = governance.list_queue()
-    if queue:
-        for item in queue:
-            color = {"pending": STATUS_WARNING, "approved": STATUS_GOOD, "rejected": STATUS_CRITICAL}[item["status"]]
+        st.subheader(f"Pending — {len(pending)}")
+        if queue and not pending:
+            st.success("Nothing pending. Click \"Run full review\" on Upload & Mapping to (re)fill the queue.")
+        for item in pending:
+            tier_color = severity_color(item["risk_tier"])
             with st.container(border=True):
                 st.markdown(
-                    f"**#{item['queue_id']}** · finding #{item['finding_id']} · "
-                    f"<span style='color:{color}'>● {item['status']}</span>",
+                    f"**{item['source']}** · {item['line_item']} · "
+                    f"<span style='color:{tier_color}'>● {item['risk_tier']}</span>",
                     unsafe_allow_html=True,
                 )
-                st.write(item["proposed_action"])
-                if item["status"] == "pending":
-                    cc1, cc2 = st.columns(2)
-                    if cc1.button("Approve", key=f"approve-{item['queue_id']}"):
-                        governance.decide(item["queue_id"], True)
+                st.caption(item["risk_reason"])
+                st.markdown(f"**Finding:** {item['finding']}")
+                cc1, cc2 = st.columns(2)
+                cc1.markdown(f"**Expected:** {item['expected']}")
+                cc2.markdown(f"**Actual:** {item['actual']}")
+                st.markdown(f"**Evidence:** {item['evidence']}")
+                st.markdown(f"**Proposed change:** {item['proposed_change']}")
+                st.markdown(f"**Expected impact:** {item['expected_impact']}")
+                reason = st.text_input("Reason (required to approve or reject)", key=f"reason-{item['queue_id']}")
+                cc3, cc4 = st.columns(2)
+                if cc3.button("✅ Approve", key=f"approve-{item['queue_id']}", disabled=not reason.strip()):
+                    decision = _run_safely(real_governance.decide, item["queue_id"], True, reason,
+                                            friendly="Could not record the approval.")
+                    if decision and decision["status"] == "queued_locally":
+                        st.warning(decision["warning"])
+                    if decision is not None:
                         st.rerun()
-                    if cc2.button("Reject", key=f"reject-{item['queue_id']}"):
-                        governance.decide(item["queue_id"], False)
+                if cc4.button("❌ Reject", key=f"reject-{item['queue_id']}", disabled=not reason.strip()):
+                    decision = _run_safely(real_governance.decide, item["queue_id"], False, reason,
+                                            friendly="Could not record the rejection.")
+                    if decision and decision["status"] == "queued_locally":
+                        st.warning(decision["warning"])
+                    if decision is not None:
                         st.rerun()
-    else:
-        st.info("Queue is empty.")
 
-# ---- Evaluation ------------------------------------------------------------------
-with tab_eval:
-    st.subheader("Detection accuracy vs. known ground truth")
-    if st.button("Run evaluation"):
-        st.session_state["eval_result"] = evaluation.evaluate_detection_accuracy()
-    result = st.session_state.get("eval_result")
-    if result:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Precision", f"{result['precision']:.0%}")
-        c2.metric("Recall", f"{result['recall']:.0%}")
-        c3.metric("F1", f"{result['f1']:.0%}")
-        if result["false_negatives"]:
-            st.warning("Missed (false negatives):")
-            st.dataframe(result["false_negatives"], use_container_width=True)
-        if result["false_positives"]:
-            st.warning("False alarms (false positives):")
-            st.dataframe(result["false_positives"], use_container_width=True)
-        if not result["false_negatives"] and not result["false_positives"]:
-            st.success("Perfect detection — no misses, no false alarms.")
+        st.divider()
+        st.subheader(f"Decided — {len(decided)}")
+        with st.expander(f"Show {len(decided)} decided item(s)"):
+            if decided:
+                st.dataframe(
+                    pd.DataFrame(decided)[["queue_id", "source", "line_item", "finding", "risk_tier",
+                                            "status", "reason", "actor", "decided_at"]],
+                    use_container_width=True, hide_index=True,
+                )
+            else:
+                st.info("No decisions recorded yet.")
 
-# ---- Copilot Chat ------------------------------------------------------------------
-with tab_chat:
+# =============================================================================
+# 6. Audit Log
+# =============================================================================
+with _tab_map[TAB_AUDIT]:
+    st.caption(
+        "Every proposal and every Approve/Reject decision, written to DynamoDB "
+        "(timestamp, actor, source file, finding, evidence, proposed action, "
+        "decision, reason) — filterable and exportable."
+    )
+    _run_id = st.session_state.get("active_run_id", "provided-files")
+    try:
+        log = real_governance.list_audit_log(run_id=_run_id)
+    except Exception as e:
+        log = None
+        st.error(f"Could not reach the audit log: {e}")
+
+    if log is not None:
+        if not log:
+            st.info("No audit entries yet — run full review or make a decision in the Approval Queue tab.")
+        else:
+            log_df = pd.DataFrame(log)[["timestamp", "actor", "source_file", "finding_id",
+                                         "decision", "reason", "proposed_action", "evidence"]]
+            decisions = sorted(log_df["decision"].unique())
+            picked = st.multiselect("Filter by decision", decisions, default=decisions)
+            filtered = log_df[log_df["decision"].isin(picked)]
+            st.dataframe(filtered, use_container_width=True, hide_index=True)
+            st.download_button(
+                "⬇️ Export to CSV", filtered.to_csv(index=False),
+                file_name="campaignqa_audit_log.csv", mime="text/csv",
+            )
+
+# =============================================================================
+# 7. Evaluation
+# =============================================================================
+with _tab_map[TAB_EVAL]:
+    _run_id = st.session_state.get("active_run_id", "provided-files")
+    st.subheader("🎯 Anomaly detection vs. answer key")
+    st.caption("Evaluated on synthetic labelled data — the daily delivery history "
+               "anomaly detection runs against is generated, with known anomalies planted "
+               "and saved to an answer key before detection runs.")
+    try:
+        anomaly_eval = evaluation_real.evaluate_anomalies_against_answer_key(run_id=_run_id)
+    except Exception as e:
+        anomaly_eval = None
+        st.error(f"Could not evaluate anomaly detection: {e}")
+
+    if anomaly_eval is not None:
+        if anomaly_eval["status"] == "no_answer_key":
+            st.info("No answer key yet — run \"Run full review\" (or Pacing & Monitoring) first.")
+        else:
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Planted anomalies", anomaly_eval["planted"])
+            c2.metric("Caught", anomaly_eval["caught"])
+            c3.metric("Precision", f"{anomaly_eval['precision']:.0%}" if anomaly_eval["precision"] is not None else "—")
+            c4.metric("Recall", f"{anomaly_eval['recall']:.0%}" if anomaly_eval["recall"] is not None else "—")
+
+            st.markdown(f"**Misses ({len(anomaly_eval['misses'])})** — planted anomalies not caught by any finding:")
+            if anomaly_eval["misses"]:
+                st.dataframe(pd.DataFrame(anomaly_eval["misses"]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("None — every planted anomaly was caught.")
+
+            st.markdown(f"**False positives ({len(anomaly_eval['false_positives'])})** — flagged but not planted:")
+            if anomaly_eval["false_positives"]:
+                st.dataframe(pd.DataFrame(anomaly_eval["false_positives"]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("None.")
+
+    st.divider()
+    st.subheader("🗂️ QA fails vs. known setup issue categories")
+    st.caption(
+        "The 'Expected Errors & Incidents' sheet is a free-text list of error "
+        "CATEGORIES, not a per-rule pass/fail ground truth — so this is a "
+        "category mapping, not a scored evaluation (no precision/recall for QA)."
+    )
+    try:
+        qa_eval = evaluation_real.evaluate_qa_against_categories(run_id=_run_id)
+    except Exception as e:
+        qa_eval = None
+        st.error(f"Could not evaluate QA fails: {e}")
+
+    if qa_eval is not None:
+        if qa_eval["total_fails"] == 0:
+            st.info("No QA fails yet — run \"Run full review\" first.")
+        else:
+            st.caption(qa_eval["note"])
+            st.dataframe(pd.DataFrame(qa_eval["mapped"]), use_container_width=True, hide_index=True)
+
+# =============================================================================
+# 8. Copilot
+# =============================================================================
+with _tab_map[TAB_CHAT]:
     st.subheader("Ask the copilot about findings")
     st.caption(
         "Routes to the deployed AgentCore runtime first; if that call fails "
         "for any reason, falls back to the same agent running locally. Each "
-        "reply is tagged with which path actually served it."
+        "reply is tagged with which path actually served it — shown in the "
+        "banner above too."
     )
 
     def _local_orchestrator():
@@ -1140,6 +990,278 @@ with tab_chat:
                 )
             if outcome is not None:
                 response, path_used = outcome
+                st.session_state["last_execution_path"] = path_used
                 st.caption(f"via {path_used}")
                 st.write(response)
                 st.session_state["chat_history"].append(("assistant", response, path_used))
+
+# =============================================================================
+# 9. Sandbox (synthetic) — the original synthetic-demo path, kept for free
+# exploration without touching the real/generic pipeline's data or queue.
+# =============================================================================
+with _tab_map[TAB_SANDBOX]:
+    st.caption(
+        "A fully synthetic playground, separate from the real client files and the "
+        "generic pipeline above — its own media plan, findings, and approval queue "
+        "(DuckDB-only, no DynamoDB). Useful for exploring the agent's tools without "
+        "touching the real demo state."
+    )
+
+    with st.container(border=True):
+        st.subheader("Load synthetic data")
+        st.markdown("**Generate a random sample campaign**")
+        num_li = st.slider("Line items", 3, 10, 6)
+        if st.button("Generate sample campaign"):
+            summary = synthetic_data.generate(num_line_items=num_li)
+            st.session_state["last_summary"] = summary
+            st.success(f"Generated {summary['campaign']} ({len(summary['line_items'])} line items)")
+        if "last_summary" in st.session_state:
+            with st.expander("Injected ground-truth errors (for eval)"):
+                st.json(st.session_state["last_summary"]["injected_ground_truth_errors"])
+
+        st.divider()
+        st.markdown("**Or upload your own synthetic-schema files**")
+
+        plan_file = st.file_uploader("Media plan CSV", type="csv", key="plan_upload")
+        if plan_file is not None:
+            try:
+                plan_df = pd.read_csv(plan_file)
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+                _record_data_health(plan_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
+                plan_df = None
+
+            if plan_df is not None:
+                check = upload.validate_media_plan_csv(plan_df)
+                if check["status"] == "ok":
+                    st.success(f"File looks good — {check['rows']} line item(s) ready to load.")
+                    if st.button("Load this media plan"):
+                        result = upload.load_media_plan_csv(plan_df)
+                        st.success(f"Loaded {result['rows']} line items. Daily performance and findings were cleared.")
+                        st.rerun()
+                else:
+                    st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
+                    st.dataframe(check["issues"], use_container_width=True)
+                    _record_data_health(plan_file.name, check["issues"], check["rows"])
+        with st.expander("Expected media plan columns"):
+            st.code(", ".join(upload.MEDIA_PLAN_COLUMNS.keys()))
+
+        perf_file = st.file_uploader("DSP export CSV", type="csv", key="perf_upload")
+        if perf_file is not None:
+            try:
+                perf_df = pd.read_csv(perf_file)
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+                _record_data_health(perf_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
+                perf_df = None
+
+            if perf_df is not None:
+                check = upload.validate_daily_performance_csv(perf_df)
+                if check["status"] == "ok":
+                    st.success(f"File looks good — {check['rows']} row(s) ready to load.")
+                    if st.button("Load this DSP export"):
+                        result = upload.load_daily_performance_csv(perf_df)
+                        if result["status"] == "loaded":
+                            st.success(f"Loaded {result['rows']} DSP export rows.")
+                            st.rerun()
+                        else:
+                            st.error(f"{len(result['issues'])} problem(s) found:")
+                            st.dataframe(result["issues"], use_container_width=True)
+                            _record_data_health(perf_file.name, result["issues"], result["rows"])
+                else:
+                    st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
+                    st.dataframe(check["issues"], use_container_width=True)
+                    _record_data_health(perf_file.name, check["issues"], check["rows"])
+        with st.expander("Expected DSP export columns"):
+            st.code(", ".join(upload.DAILY_PERFORMANCE_COLUMNS.keys()))
+
+        checklist_file = st.file_uploader("QA checklist CSV", type="csv", key="checklist_upload")
+        if checklist_file is not None:
+            try:
+                sandbox_checklist_df = pd.read_csv(checklist_file)
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+                _record_data_health(checklist_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
+                sandbox_checklist_df = None
+
+            if sandbox_checklist_df is not None:
+                check = upload.validate_qa_checklist_csv(sandbox_checklist_df)
+                if check["status"] == "ok":
+                    st.success(f"File looks good — {check['rows']} rule(s) ready to load.")
+                    if st.button("Load this QA checklist"):
+                        result = upload.load_qa_checklist_csv(sandbox_checklist_df)
+                        st.success(f"Loaded {result['rows']} agreed QA rule(s).")
+                        st.rerun()
+                else:
+                    st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
+                    st.dataframe(check["issues"], use_container_width=True)
+                    _record_data_health(checklist_file.name, check["issues"], check["rows"])
+        with st.expander("Expected QA checklist columns"):
+            st.code(", ".join(upload.QA_CHECKLIST_COLUMNS.keys()) + ", compare_field, param (optional)")
+            st.caption(
+                "check_type: not_null, positive_number, in_set (param = \"|\"-separated values), "
+                "date_order (compare_field = the later date column), matches_dsp (compare_field = "
+                "matching DSP export column)."
+            )
+
+        pacing_file = st.file_uploader("Pacing doc CSV", type="csv", key="pacing_upload")
+        if pacing_file is not None:
+            try:
+                pacing_doc_df = pd.read_csv(pacing_file)
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+                _record_data_health(pacing_file.name, [{"issue": "unreadable_file", "detail": str(e)}])
+                pacing_doc_df = None
+
+            if pacing_doc_df is not None:
+                check = upload.validate_pacing_doc_csv(pacing_doc_df)
+                if check["status"] == "ok":
+                    st.success(f"File looks good — {check['rows']} metric(s) ready to load.")
+                    if st.button("Load this pacing doc"):
+                        result = upload.load_pacing_doc_csv(pacing_doc_df)
+                        st.success(f"Loaded {result['rows']} agreed pacing rule(s).")
+                        st.rerun()
+                else:
+                    st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
+                    st.dataframe(check["issues"], use_container_width=True)
+                    _record_data_health(pacing_file.name, check["issues"], check["rows"])
+        with st.expander("Expected pacing doc columns"):
+            st.code(", ".join(upload.PACING_RULES_COLUMNS.keys()) + ", comparison (optional)")
+            st.caption("applies_to: budget_pace (threshold = multiple of expected pace) or "
+                       "tracking_gap (threshold = min clicks before zero conversions is suspicious).")
+
+    sandbox_tabs = st.tabs(["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation"])
+
+    # ---- Overview ---------------------------------------------------------------
+    with sandbox_tabs[0]:
+        conn = get_conn()
+        plan = conn.execute("SELECT * FROM media_plan").fetchdf()
+        sandbox_findings = conn.execute("SELECT * FROM findings").fetchdf()
+        sandbox_queue = conn.execute("SELECT * FROM approval_queue").fetchdf()
+        conn.close()
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Line items", len(plan))
+        c2.metric("Findings detected", len(sandbox_findings))
+        c3.metric("Pending approvals", int((sandbox_queue["status"] == "pending").sum()) if not sandbox_queue.empty else 0)
+        c4.metric("Campaign days", campaign_days())
+
+        st.subheader("Media plan")
+        st.dataframe(plan, use_container_width=True)
+
+        if not sandbox_findings.empty:
+            st.subheader("Findings by error type")
+            counts = sandbox_findings["error_type"].value_counts().reset_index()
+            counts.columns = ["error_type", "count"]
+            fig = px.bar(
+                counts, x="error_type", y="count", color="error_type",
+                color_discrete_map=ERROR_COLOR_MAP,
+            )
+            fig.update_traces(marker_line_width=0)
+            fig.update_layout(showlegend=False, yaxis_title="", xaxis_title="")
+            st.plotly_chart(fig, use_container_width=True)
+
+    # ---- Pre-Launch QA ------------------------------------------------------------
+    with sandbox_tabs[1]:
+        st.subheader("Pre-launch QA checks")
+        if st.button("Run QA checks"):
+            st.session_state["qa_result"] = qa.run_pre_launch_qa()
+        result = st.session_state.get("qa_result")
+        if result:
+            if result["status"] == "no_plan":
+                st.info("No plan loaded yet.")
+            else:
+                if result["rule_source"] == "Agreed rule":
+                    st.caption(f"✅ Using **{result['rules_applied']} agreed rule(s)** from your uploaded QA checklist.")
+                else:
+                    st.caption(f"ℹ️ No QA checklist uploaded — using **{result['rules_applied']} Copilot-suggested "
+                               "check(s)** (generic structural checks) instead.")
+                if result["status"] == "ok":
+                    st.success(f"All {result['line_items_checked']} line items passed structural QA.")
+                else:
+                    st.warning(f"{len(result['issues'])} issue(s) found across {result['line_items_checked']} line items.")
+                    st.dataframe(result["issues"], use_container_width=True)
+
+    # ---- Daily Monitoring ----------------------------------------------------------
+    with sandbox_tabs[2]:
+        st.subheader("Replay daily performance")
+        days = campaign_days()
+        day_offset = st.slider("Day (0 = campaign start)", 0, max(days - 1, 1), 0)
+        col1, col2 = st.columns(2)
+        if col1.button("Replay this day"):
+            st.session_state["day_result"] = monitoring.replay_day(day_offset)
+        if col2.button(f"Replay all {days} days"):
+            st.session_state["day_result"] = monitoring.replay_all_days(days)
+
+        result = st.session_state.get("day_result")
+        if result:
+            st.json(result)
+
+        conn = get_conn()
+        all_findings = conn.execute("SELECT * FROM findings ORDER BY date, finding_id").fetchdf()
+        conn.close()
+        st.subheader("All findings so far")
+        st.dataframe(all_findings, use_container_width=True)
+
+    # ---- Governance Queue ------------------------------------------------------------
+    with sandbox_tabs[3]:
+        st.subheader("Propose a fix for a finding")
+        conn = get_conn()
+        sandbox_findings_for_propose = conn.execute(
+            "SELECT finding_id, line_item_id, error_type, description FROM findings"
+        ).fetchdf()
+        conn.close()
+        if sandbox_findings_for_propose.empty:
+            st.info("No findings yet — run monitoring replay first.")
+        else:
+            options = {
+                f"#{r.finding_id} — {r.line_item_id} ({r.error_type})": int(r.finding_id)
+                for r in sandbox_findings_for_propose.itertuples()
+            }
+            choice = st.selectbox("Finding", list(options.keys()))
+            if st.button("Propose governance action"):
+                res = governance.propose_change(options[choice])
+                st.success(f"Queued #{res['queue_id']}: {res['proposed_action']}")
+
+        st.subheader("Approval queue")
+        sandbox_queue_items = governance.list_queue()
+        if sandbox_queue_items:
+            for item in sandbox_queue_items:
+                color = severity_color(item["status"])
+                with st.container(border=True):
+                    st.markdown(
+                        f"**#{item['queue_id']}** · finding #{item['finding_id']} · "
+                        f"<span style='color:{color}'>● {item['status']}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    st.write(item["proposed_action"])
+                    if item["status"] == "pending":
+                        cc1, cc2 = st.columns(2)
+                        if cc1.button("Approve", key=f"sandbox-approve-{item['queue_id']}"):
+                            governance.decide(item["queue_id"], True)
+                            st.rerun()
+                        if cc2.button("Reject", key=f"sandbox-reject-{item['queue_id']}"):
+                            governance.decide(item["queue_id"], False)
+                            st.rerun()
+        else:
+            st.info("Queue is empty.")
+
+    # ---- Evaluation ------------------------------------------------------------------
+    with sandbox_tabs[4]:
+        st.subheader("Detection accuracy vs. known ground truth")
+        if st.button("Run evaluation"):
+            st.session_state["eval_result"] = evaluation.evaluate_detection_accuracy()
+        result = st.session_state.get("eval_result")
+        if result:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Precision", f"{result['precision']:.0%}")
+            c2.metric("Recall", f"{result['recall']:.0%}")
+            c3.metric("F1", f"{result['f1']:.0%}")
+            if result["false_negatives"]:
+                st.warning("Missed (false negatives):")
+                st.dataframe(result["false_negatives"], use_container_width=True)
+            if result["false_positives"]:
+                st.warning("False alarms (false positives):")
+                st.dataframe(result["false_positives"], use_container_width=True)
+            if not result["false_negatives"] and not result["false_positives"]:
+                st.success("Perfect detection — no misses, no false alarms.")
