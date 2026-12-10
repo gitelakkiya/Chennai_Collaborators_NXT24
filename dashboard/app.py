@@ -168,6 +168,20 @@ def _run_safely(fn, *args, friendly: str = "Something went wrong running that ac
         return None
 
 
+def _add_today_marker(fig, as_of_date, label: str = "Today", color: str = "#f2a600") -> None:
+    """A vertical line + label at a date on a plotly figure's x-axis.
+    add_vline/add_hline with a datetime x and an annotation_text raise
+    "Addition/subtraction of integers ... with Timestamp is no longer
+    supported" on current plotly/pandas (it tries to offset the datetime
+    by an integer pixel count internally) — add_shape/add_annotation with
+    an ISO date string avoids that arithmetic entirely."""
+    x = pd.Timestamp(as_of_date).date().isoformat()
+    fig.add_shape(type="line", x0=x, x1=x, xref="x", y0=0, y1=1, yref="paper",
+                  line=dict(dash="dot", color=color))
+    fig.add_annotation(x=x, y=1, xref="x", yref="paper", text=label, showarrow=False,
+                        yanchor="bottom", font=dict(color=color))
+
+
 def _rule_set_label(run_id: str) -> str:
     """What rule set actually produced the QA findings for this run — never
     guessed, read straight from the finding sources that were written."""
@@ -1101,27 +1115,38 @@ with _tab_map[TAB_MONITOR]:
                 if _campaign_daily is None or _campaign_daily.empty:
                     st.info("No daily performance data for this campaign to chart.")
                 else:
-                    _metrics = monitoring_agent.compute_daily_metrics(_campaign_daily).sort_values("day")
-                    _metrics["cumulative_spend"] = _metrics["cost"].cumsum()
-                    _incident_dates = {ev["date"] for i in incidents
-                                        if i["account"] == _pick[0] and i.get("platform") == _pick[1]
-                                        for ev in i["evidence"]}
-                    _cum_fig = px.line(_metrics, x="day", y="cumulative_spend", title="Cumulative spend vs budget")
-                    _cum_fig.add_hline(y=_row["total_budget"], line_dash="dash",
-                                        annotation_text="Total budget", line_color=COLOR_BUDGET)
-                    _cum_fig.add_vline(x=pd.Timestamp(result["as_of"]), line_dash="dot",
-                                        annotation_text="Today", line_color=COLOR_TRACKING)
-                    st.plotly_chart(_cum_fig, use_container_width=True)
+                    def _render_cumulative_chart():
+                        metrics = monitoring_agent.compute_daily_metrics(_campaign_daily).sort_values("day")
+                        metrics["cumulative_spend"] = metrics["cost"].cumsum()
+                        fig = px.line(metrics, x="day", y="cumulative_spend", title="Cumulative spend vs budget")
+                        fig.add_hline(y=_row["total_budget"], line_dash="dash",
+                                      annotation_text="Total budget", line_color=COLOR_BUDGET)
+                        _add_today_marker(fig, result["as_of"])
+                        return fig, metrics
 
-                    for metric_col, label in (("cost", "Daily cost"), ("ctr", "CTR"), ("cpa", "CPA")):
-                        if metric_col not in _metrics.columns or _metrics[metric_col].isna().all():
-                            continue
-                        mini = px.line(_metrics, x="day", y=metric_col, title=label)
-                        flagged = _metrics[_metrics["day"].isin(_incident_dates)]
-                        if not flagged.empty:
-                            mini.add_scatter(x=flagged["day"], y=flagged[metric_col], mode="markers",
-                                              marker=dict(color=STATUS_CRITICAL, size=10), name="Incident day")
-                        st.plotly_chart(mini, use_container_width=True)
+                    chart_result = _run_safely(_render_cumulative_chart, friendly="Chart unavailable.")
+                    if chart_result is not None:
+                        _cum_fig, _metrics = chart_result
+                        st.plotly_chart(_cum_fig, use_container_width=True)
+
+                        _incident_dates = {ev["date"] for i in incidents
+                                            if i["account"] == _pick[0] and i.get("platform") == _pick[1]
+                                            for ev in i["evidence"]}
+
+                        def _render_mini_chart(metric_col, label):
+                            mini = px.line(_metrics, x="day", y=metric_col, title=label)
+                            flagged = _metrics[_metrics["day"].isin(_incident_dates)]
+                            if not flagged.empty:
+                                mini.add_scatter(x=flagged["day"], y=flagged[metric_col], mode="markers",
+                                                  marker=dict(color=STATUS_CRITICAL, size=10), name="Incident day")
+                            return mini
+
+                        for metric_col, label in (("cost", "Daily cost"), ("ctr", "CTR"), ("cpa", "CPA")):
+                            if metric_col not in _metrics.columns or _metrics[metric_col].isna().all():
+                                continue
+                            mini_fig = _run_safely(_render_mini_chart, metric_col, label, friendly="Chart unavailable.")
+                            if mini_fig is not None:
+                                st.plotly_chart(mini_fig, use_container_width=True)
 
 # =============================================================================
 # 5. Approval Queue
@@ -1567,15 +1592,20 @@ with _tab_map[TAB_SANDBOX]:
 
         if not sandbox_findings.empty:
             st.subheader("Findings by error type")
-            counts = sandbox_findings["error_type"].value_counts().reset_index()
-            counts.columns = ["error_type", "count"]
-            fig = px.bar(
-                counts, x="error_type", y="count", color="error_type",
-                color_discrete_map=ERROR_COLOR_MAP,
-            )
-            fig.update_traces(marker_line_width=0)
-            fig.update_layout(showlegend=False, yaxis_title="", xaxis_title="")
-            st.plotly_chart(fig, use_container_width=True)
+            def _render_findings_chart():
+                counts = sandbox_findings["error_type"].value_counts().reset_index()
+                counts.columns = ["error_type", "count"]
+                fig = px.bar(
+                    counts, x="error_type", y="count", color="error_type",
+                    color_discrete_map=ERROR_COLOR_MAP,
+                )
+                fig.update_traces(marker_line_width=0)
+                fig.update_layout(showlegend=False, yaxis_title="", xaxis_title="")
+                return fig
+
+            findings_fig = _run_safely(_render_findings_chart, friendly="Chart unavailable.")
+            if findings_fig is not None:
+                st.plotly_chart(findings_fig, use_container_width=True)
 
     # ---- Pre-Launch QA ------------------------------------------------------------
     with sandbox_tabs[1]:
