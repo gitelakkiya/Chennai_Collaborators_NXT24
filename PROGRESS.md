@@ -1,6 +1,6 @@
 # Progress — Campaign QA & Monitoring Copilot (NXT24 Challenge N11)
 
-Status as of commit `c2880c8` (Phase 2 complete). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
+Status as of commit `178ccd0` (Phase 3 + AgentCore deploy complete). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
 
 ## What's built and working
 
@@ -18,6 +18,16 @@ Status as of commit `c2880c8` (Phase 2 complete). See [PROJECT_BRIEF.md](PROJECT
 - Each grouped finding gets a Sonnet-generated likely cause + recommended action (verified against live Bedrock), falling back to a deterministic template if the model call fails, so the action feed never goes blank.
 - Dashboard "Real Data Monitoring" tab: pacing table with status colors, per-line-item charts (actual metric + rolling baseline band ±2.5σ + anomalies marked with star/label), and action-feed cards showing expected (clean-baseline, non-anomalous days) vs actual (averaged over the flagged days), evidence, likely cause, recommended action. No approvals wired yet — explicitly deferred.
 
+### Phase 3 — Governance + AgentCore deployment
+- **Unified approval queue** (`real_governance.py`, DynamoDB `campaignqa-approval-queue`): every QA fail and every grouped monitoring finding becomes one proposal (source, line item, finding, evidence, proposed change, expected impact, risk tier). Idempotent by a deterministic `queue_id` (e.g. `qa::10::MP-row35`, `mon::spend_spike::1032592603`) so re-running QA/monitoring never overwrites a human's prior decision.
+- **Risk tiering**: "Senior approval required" for budget changes >20% (computed from the actual clean-baseline deviation for spend-affecting anomalies, not guessed), pause/disable actions, or flight-date-changing QA rules; everything else is "Standard" (1 approver).
+- **Approve/Reject**: mandatory reason, never applies anything — approved items are only ever marked "Approved - ready to apply". Every proposal and decision writes to a DynamoDB audit log (`campaignqa-audit-log`): timestamp, actor, source file, finding, evidence, proposed action, decision, reason.
+- Dashboard: new "Approval Queue" tab (pending cards with Approve/Reject + reason, decided-items table) and "Audit Log" tab (filterable by decision, CSV export).
+- **Orchestrator tools**: added the brief's named tool set directly on the orchestrator — `qa_check`, `pacing_check`, `anomaly_detect`, `recommend_action`, `explain_finding` (Haiku — cheap, plain-language only), `submit_for_approval`, `log_decision` — plus `run_full_review` that runs QA → pacing → anomaly detection → submit in one call.
+- **Deployed to Bedrock AgentCore Runtime** (`direct_code_deploy`, no Docker): `app/agent` → `campaignqa_orchestrator`, ARN in `app/agent/.bedrock_agentcore.yaml`. Two deploy-only bugs found and fixed (neither showed up in local dev): DuckDB couldn't write to the read-only `/var/task` (fixed via `CAMPAIGN_DB_PATH` env var pointing at `/tmp`), and the real client files live in a sibling `agentcore/` folder that isn't packaged by AgentCore (fixed by bundling a copy at `app/agent/data/provided/` with a resolver that prefers it when present). Also had to grant the execution role DynamoDB access (it only had Bedrock/S3 by default) and raise boto3's read timeout past 60s for the multi-step `run_full_review` call.
+- **Local-fallback routing** (`agentcore_client.py`): the dashboard's Copilot Chat and "Run full review" button try the deployed AgentCore runtime first and fall back to constructing the same Strands agent locally on any failure (not deployed, cold-start timeout, network issue) — each reply is tagged "via AgentCore runtime" or "via local fallback" so it's never ambiguous which one actually ran.
+- **Verified end to end against the live deployed runtime** (not just locally): `agentcore invoke` with "Run a full review..." produced the same 7 QA fails / 3 pacing lines / 9 monitoring findings (5/5 planted anomalies caught) as the local path, and filled the approval queue to 16 items via `submit_for_approval`.
+
 ## What's committed
 
 | Commit | What |
@@ -27,8 +37,11 @@ Status as of commit `c2880c8` (Phase 2 complete). See [PROJECT_BRIEF.md](PROJECT
 | `527df8f` | Phase 1 UI rework: exception-review report |
 | `aba3ff2` | Phase 1 polish: readable blanks, string IDs, grouped fail cards |
 | `c2880c8` | Phase 2: pacing engine + synthetic anomaly detection + action feed |
+| `1e6e4c6` | Add PROGRESS.md |
+| `8c29cee` | Phase 3: unified approval queue, DynamoDB audit log, governance tools |
+| `178ccd0` | Deploy orchestrator to Bedrock AgentCore, local-agent fallback in the UI |
 
-The 4 real provided files are committed under `agentcore/data/provided/` — per the brief, this repo is the only backup once the AWS account is deleted.
+The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
 ## Key decisions
 
@@ -37,19 +50,22 @@ The 4 real provided files are committed under `agentcore/data/provided/` — per
 - **Pacing from the pacing doc, recomputed live, not read from cache**: the Excel file's cached formula values depend on whatever date Excel last calculated them at (confirmed: cached "Expected Pacing" matched a `TODAY()` of 2026-12-09, one day stale vs. this environment's actual "today" of 2026-12-10). We re-derive expected/actual/ratio from budget, flight dates, and spend-to-date every run instead of trusting the stored formula output.
 - **Synthetic daily history, clearly labeled**: no provided file has delivery history, only point-in-time snapshots, so Phase 2's anomaly detection runs on generated data. It is labeled SYNTHETIC in function names, docstrings, DB column (`is_synthetic`), and every dashboard surface (tab caption, chart titles, action-feed captions) — never presented as if it were real.
 - **"Can't check" is a first-class result, never silently dropped.** Both the QA engine and pacing engine report it explicitly with the specific reason (missing field, no Campaign-level sheet, no matched DSP record), per the brief's governance requirement to show missing data honestly.
+- **Risk tiers from the brief's own assumption, made concrete with real numbers where possible**: rather than guess "is this high-impact," spend-affecting monitoring findings compute the actual % deviation from the line's own clean baseline and compare to the 20% threshold; QA fixes that touch budget/flight-date rules or any proposed action mentioning "pause" are flagged senior conservatively even without a computed number.
+- **AgentCore-first with a visible local fallback, not a silent one**: the brief didn't require this, but since a live deploy can always have a cold start or transient failure, the dashboard always shows which path served each response rather than hiding the distinction. The fallback reconstructs the *same* Strands agent with the *same* tools locally — it isn't a degraded stand-in.
+- **Deploy-time bugs were found by actually deploying, not by code review**: local dev never exercises the read-only `/var/task` filesystem or the fact that only `app/agent` gets packaged, so both issues (DB path, missing data files) were invisible until the first real `agentcore deploy`. Lesson for future phases: don't trust "works locally" as evidence it'll work deployed.
 
 ## Open issues / not yet confirmed
 
 - **Mentor hasn't confirmed** the MP↔DSP matching heuristic or the "no real daily history exists, so anomalies are synthetic" approach — both were flagged for parallel confirmation when Phase 1 was proposed; no update received yet as of this commit.
-- Approval tiers (standard vs. senior-approval-required for budget change >20%/pause/flight change) are still just an assumption from the brief, not wired into any code yet.
-- DynamoDB audit log (the brief's actual target for governance/audit) doesn't exist yet — everything is in local DuckDB so far, which is fine for the local dev/demo path but not the deployed architecture.
 - No evaluation of the real QA/pacing findings against a ground truth exists yet (Phase 2's anomaly detection *does* have one, via the synthetic answer key — Phase 1's QA findings don't, since there's no "expected failures" ground truth file provided).
 - Daily Monitoring / Governance Queue / Evaluation tabs in the dashboard still only serve the old synthetic-generic demo path (`synthetic_data.py`, generic `media_plan`/`daily_performance` tables) — not yet unified with the real-data path.
-- `uv` is not on `$PATH` by default in this environment; every run so far has required `export PATH="$HOME/.local/bin:$PATH"` first.
+- The deployed AgentCore runtime's DuckDB lives in `/tmp`, so it resets on cold start — each fresh session needs `run_full_review` (or `qa_check`) called again before pacing/monitoring/governance tools have anything to act on. Fine for a demo, worth a persistent store (S3 or RDS-free alternative) before any real production use.
+- Memory (semantic/episodic) was disabled for this deploy (`-dm` flag) to keep the deploy loop fast within the timebox — not wired up at all yet.
+- `uv` and `agentcore` are not on `$PATH` by default in this environment; every run so far has required `export PATH="$HOME/.local/bin:$PATH"` first. The `agentcore` CLI used is the pip-installable `bedrock-agentcore-starter-toolkit` (via `uvx --from bedrock-agentcore-starter-toolkit agentcore ...`) — the newer npm `@aws/agentcore` CLI is installed globally but crashes on this environment's Node 18 (needs Node 20+ for a regex feature it uses).
 
 ## Next phases
 
-1. **Phase 3 — Governance**: approval queue (Approve/Reject + mandatory reason) for both QA fixes and monitoring recommended actions, approval tiers (standard vs. senior), DynamoDB-backed audit log (timestamp, actor, input file version, finding, evidence, recommendation, decision, reason) replacing/augmenting the local DuckDB tables.
-2. **Copilot chat grounded in findings**: wire the orchestrator's chat tool to answer only from persisted findings/pacing/monitoring/audit data, explicitly saying so when evidence is missing — not yet done for the real-data path (today's chat tool only sees the synthetic-demo tables via `dashboard_snapshot`).
-3. **Unify the two dashboard paths**: fold Daily Monitoring/Governance/Evaluation into the real-data tables once governance exists, instead of maintaining parallel synthetic and real flows.
+1. **Copilot chat grounded in findings**: the chat tool now routes through AgentCore/local-fallback, but still answers from whatever's in the (possibly fresh/empty) DuckDB at call time rather than being told explicitly to say "no evidence yet" — tighten that grounding.
+2. **Unify the two dashboard paths**: fold Daily Monitoring/Governance/Evaluation into the real-data tables now that real governance exists, instead of maintaining parallel synthetic and real flows.
+3. **Persistent storage for the deployed runtime**: `/tmp` DuckDB resets per cold start; move findings/pacing/monitoring state to something that survives (S3-backed, or keep it DynamoDB like the queue/audit log already are).
 4. **Deliverables for code freeze**: one-page recommendation, architecture diagram, scalability roadmap, pitch deck — none started yet.
