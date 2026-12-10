@@ -214,3 +214,33 @@ def test_cap_or_pause_recommendation_requires_senior_approval(fake_dynamo):
     real_governance.submit_monitoring_agent_proposals("run-2", recs)
     queue = real_governance.list_queue(run_id="run-2")
     assert queue[0]["risk_tier"] == "Senior approval required"
+
+
+def test_monitoring_recommendation_to_queue_to_decision_to_audit_log(fake_dynamo):
+    """Full N11 governance loop for a monitoring-agent recommendation:
+    detect -> recommend -> queue (Source: Monitoring) -> human decision
+    (mandatory reason) -> a new audit-log entry, never auto-applied."""
+    from specialists import real_governance
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    recs = monitoring.build_monitoring_recommendations(incidents)
+
+    real_governance.submit_monitoring_agent_proposals("run-audit", recs)
+    queue_item = real_governance.list_queue(run_id="run-audit")[0]
+    assert queue_item["status"] == real_governance.STATUS_PENDING
+
+    before_audit = len(real_governance.list_audit_log(run_id="run-audit"))
+    decision = real_governance.decide(queue_item["queue_id"], approve=True, reason="Confirmed, raising cap.")
+    assert decision["status"] == "ok"
+
+    after = real_governance.list_queue(run_id="run-audit")[0]
+    assert after["status"] == real_governance.STATUS_APPROVED  # marked ready, never auto-applied
+
+    audit = real_governance.list_audit_log(run_id="run-audit")
+    assert len(audit) == before_audit + 1
+    decision_entry = next(a for a in audit if a["decision"] == real_governance.STATUS_APPROVED)
+    assert decision_entry["finding_id"] == queue_item["queue_id"]
+    assert decision_entry["reason"] == "Confirmed, raising cap."
