@@ -1,0 +1,81 @@
+import os
+import duckdb
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "data", "campaign.duckdb")
+
+
+def get_conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    return duckdb.connect(DB_PATH)
+
+
+def init_schema():
+    conn = get_conn()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS media_plan (
+            line_item_id VARCHAR PRIMARY KEY,
+            campaign VARCHAR,
+            channel VARCHAR,
+            planned_budget DOUBLE,
+            planned_geo VARCHAR,
+            start_date DATE,
+            end_date DATE,
+            creative_id VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS daily_performance (
+            line_item_id VARCHAR,
+            date DATE,
+            spend DOUBLE,
+            clicks INTEGER,
+            conversions INTEGER,
+            actual_geo VARCHAR,
+            live_creative_id VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ground_truth_errors (
+            line_item_id VARCHAR,
+            error_type VARCHAR,
+            description VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE SEQUENCE IF NOT EXISTS findings_seq START 1
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS findings (
+            finding_id BIGINT PRIMARY KEY DEFAULT nextval('findings_seq'),
+            line_item_id VARCHAR,
+            date DATE,
+            error_type VARCHAR,
+            severity VARCHAR,
+            description VARCHAR,
+            detected_at TIMESTAMP DEFAULT current_timestamp
+        )
+    """)
+    conn.execute("""
+        CREATE SEQUENCE IF NOT EXISTS queue_seq START 1
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS approval_queue (
+            queue_id BIGINT PRIMARY KEY DEFAULT nextval('queue_seq'),
+            finding_id BIGINT,
+            proposed_action VARCHAR,
+            status VARCHAR DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT current_timestamp,
+            decided_at TIMESTAMP
+        )
+    """)
+    conn.close()
+
+
+def reset_schema():
+    conn = get_conn()
+    for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue"]:
+        conn.execute(f"DROP TABLE IF EXISTS {t}")
+    conn.execute("DROP SEQUENCE IF EXISTS findings_seq")
+    conn.execute("DROP SEQUENCE IF EXISTS queue_seq")
+    conn.close()
+    init_schema()
