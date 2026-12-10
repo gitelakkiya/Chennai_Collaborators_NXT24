@@ -1,6 +1,6 @@
 # Progress — Campaign QA & Monitoring Copilot (NXT24 Challenge N11)
 
-Status as of commit `178ccd0` (Phase 3 + AgentCore deploy complete). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
+Status as of Step 6 (grounded chat, evaluation, messy-input hardening — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
 
 ## What's built and working
 
@@ -28,6 +28,14 @@ Status as of commit `178ccd0` (Phase 3 + AgentCore deploy complete). See [PROJEC
 - **Local-fallback routing** (`agentcore_client.py`): the dashboard's Copilot Chat and "Run full review" button try the deployed AgentCore runtime first and fall back to constructing the same Strands agent locally on any failure (not deployed, cold-start timeout, network issue) — each reply is tagged "via AgentCore runtime" or "via local fallback" so it's never ambiguous which one actually ran.
 - **Verified end to end against the live deployed runtime** (not just locally): `agentcore invoke` with "Run a full review..." produced the same 7 QA fails / 3 pacing lines / 9 monitoring findings (5/5 planted anomalies caught) as the local path, and filled the approval queue to 16 items via `submit_for_approval`.
 
+### Step 6 — Grounded chat, real-data evaluation, messy-input hardening
+- **Audit log append-only, verified**: a user-reported discrepancy (17 vs. expected 18 entries after 2 approvals) was investigated and confirmed to be a timing artifact, not a bug — a direct DynamoDB scan showed 18 entries, 18 unique `audit_id`s, with every `decide()` call writing a brand-new entry rather than updating the proposal's. `real_governance.py`'s audit logging needed no fix.
+- **Grounded Copilot Chat** (`grounded_chat.py`): two new tools, `chat_lookup` (Haiku, direct lookups) and `chat_reasoning` (Sonnet, cross-item comparison/summary), both built on a shared `GROUNDING_SYSTEM_RULES` prompt that restricts the model to a context block assembled from the real QA findings, monitoring findings, approval queue, and audit log (`build_grounding_context()`), requires citing the id behind every claim (`qa::<rule>::<mp_row>`, `mon::<type>::<io_id>`, `queue_id:`, `audit_id:`), and says "Not enough evidence..." when the context doesn't support an answer. The orchestrator's system prompt (`main.py`) routes every chat message — including off-topic ones — to one of these two tools rather than answering directly; verified live against the deployed AgentCore runtime that an off-topic question ("capital of France") is correctly refused with "not enough evidence," and a direct lookup correctly cites the queue_id/audit_id.
+- **Real Data Evaluation tab** (`evaluation_real.py` + dashboard "Real Data Evaluation" tab): two deliberately different evaluation halves, because the available ground truth differs. (1) Anomaly detection vs. the SYNTHETIC answer key — real precision/recall, since the planted anomalies are known exactly; labeled "evaluated on synthetic labelled data" everywhere, misses and false positives each carry a plain-language reason. (2) QA fails vs. the "Expected Errors & Incidents" sheet — that sheet is a free-text category list, not a per-rule ground truth, so this is honestly presented as a keyword-overlap category mapping with no precision/recall claimed, rather than inventing a metric the data doesn't support.
+- **Data Health panel**: every CSV upload block (media plan, DSP export, QA checklist, pacing doc) now logs what was skipped/rejected and why to `st.session_state["data_health_log"]` via `_record_data_health()`, rendered as a running, newest-first expander list in the sidebar. Verified all 6 requested messy-input scenarios against `upload.py` directly — missing column, bad dates, duplicate IDs, unmatched line_item_id, an empty-with-headers file, and a wrong file type (binary PNG) / a truly empty 0-byte file — none crash; `upload.py` already returned a structured `issues` list or raised an exception the dashboard's existing try/except catches, so no changes were needed to the validation engine itself, only to logging/display.
+- **Two pre-existing bugs fixed in passing** (both predate this step, confirmed via git blame/timestamps, and were blocking the dashboard from reaching the Copilot Chat / Evaluation tabs at all): `campaign_days()` returned a float (not int) when the media plan had `NaT` flight dates, which crashed `st.slider`'s strict type-matching in the old synthetic "Daily Monitoring" tab; and that same slider crashed again with `min_value == max_value` when `days == 0`. Found via Streamlit's `AppTest` headless harness, which is now the fastest way to smoke-test the whole dashboard script without a browser.
+- **Redeploy gotcha**: `agentcore deploy --auto-update-on-conflict` without re-passing `--env CAMPAIGN_DB_PATH=/tmp/campaign.duckdb` resets the runtime's environment variables, silently reverting to the read-only `/var/task` DB path and leaving the endpoint in `UPDATE_FAILED` (confirmed via CloudWatch build logs) while still serving the previous version. Every redeploy must re-pass that `--env` flag.
+
 ## What's committed
 
 | Commit | What |
@@ -40,6 +48,7 @@ Status as of commit `178ccd0` (Phase 3 + AgentCore deploy complete). See [PROJEC
 | `1e6e4c6` | Add PROGRESS.md |
 | `8c29cee` | Phase 3: unified approval queue, DynamoDB audit log, governance tools |
 | `178ccd0` | Deploy orchestrator to Bedrock AgentCore, local-agent fallback in the UI |
+| `a667c51` | Step 6: grounded Copilot Chat, real-data evaluation tab, messy-input hardening |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
@@ -57,15 +66,17 @@ The 4 real provided files are committed under `agentcore/data/provided/` (local 
 ## Open issues / not yet confirmed
 
 - **Mentor hasn't confirmed** the MP↔DSP matching heuristic or the "no real daily history exists, so anomalies are synthetic" approach — both were flagged for parallel confirmation when Phase 1 was proposed; no update received yet as of this commit.
-- No evaluation of the real QA/pacing findings against a ground truth exists yet (Phase 2's anomaly detection *does* have one, via the synthetic answer key — Phase 1's QA findings don't, since there's no "expected failures" ground truth file provided).
+- ~~No evaluation of the real QA/pacing findings against a ground truth exists yet~~ — Step 6 added a real precision/recall evaluation for anomalies vs. the synthetic answer key, and an honest (non-scored, no fabricated precision/recall) category mapping for QA fails vs. the "Expected Errors & Incidents" sheet, since that sheet has no per-rule ground truth.
 - Daily Monitoring / Governance Queue / Evaluation tabs in the dashboard still only serve the old synthetic-generic demo path (`synthetic_data.py`, generic `media_plan`/`daily_performance` tables) — not yet unified with the real-data path.
 - The deployed AgentCore runtime's DuckDB lives in `/tmp`, so it resets on cold start — each fresh session needs `run_full_review` (or `qa_check`) called again before pacing/monitoring/governance tools have anything to act on. Fine for a demo, worth a persistent store (S3 or RDS-free alternative) before any real production use.
 - Memory (semantic/episodic) was disabled for this deploy (`-dm` flag) to keep the deploy loop fast within the timebox — not wired up at all yet.
 - `uv` and `agentcore` are not on `$PATH` by default in this environment; every run so far has required `export PATH="$HOME/.local/bin:$PATH"` first. The `agentcore` CLI used is the pip-installable `bedrock-agentcore-starter-toolkit` (via `uvx --from bedrock-agentcore-starter-toolkit agentcore ...`) — the newer npm `@aws/agentcore` CLI is installed globally but crashes on this environment's Node 18 (needs Node 20+ for a regex feature it uses).
 
+- Redeploying to AgentCore requires remembering to re-pass `--env CAMPAIGN_DB_PATH=/tmp/campaign.duckdb` every time, or the endpoint silently reverts to the read-only `/var/task` path and ends up `UPDATE_FAILED` while still serving the previous version — found and fixed once in Step 6, but worth baking into a deploy script so it's never forgotten again.
+
 ## Next phases
 
-1. **Copilot chat grounded in findings**: the chat tool now routes through AgentCore/local-fallback, but still answers from whatever's in the (possibly fresh/empty) DuckDB at call time rather than being told explicitly to say "no evidence yet" — tighten that grounding.
+1. ~~**Copilot chat grounded in findings**~~ — done in Step 6: `chat_lookup`/`chat_reasoning`, grounded strictly in loaded findings/queue/audit log, citing ids, routed through the AgentCore orchestrator for every chat message.
 2. **Unify the two dashboard paths**: fold Daily Monitoring/Governance/Evaluation into the real-data tables now that real governance exists, instead of maintaining parallel synthetic and real flows.
 3. **Persistent storage for the deployed runtime**: `/tmp` DuckDB resets per cold start; move findings/pacing/monitoring state to something that survives (S3-backed, or keep it DynamoDB like the queue/audit log already are).
 4. **Deliverables for code freeze**: one-page recommendation, architecture diagram, scalability roadmap, pitch deck — none started yet.
