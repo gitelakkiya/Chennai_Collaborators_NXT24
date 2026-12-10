@@ -83,7 +83,7 @@ Status as of Step 9 (demo polish — single unified flow, banner, "Run full revi
 | `fb74059` | Step 7: generic ingestion pipeline for any media plan / DSP export |
 | `0d3a63f` | Step 8: pytest regression suite, failure handling, guardrails, idempotency tests, reset demo, agreed-rule checklists, redeploy |
 | `79d3672` | Record Step 8 commit hash in PROGRESS.md |
-| _pending_ | Step 9: demo polish — unified tab flow, persistent context banner, single primary "Run full review" action with genuine per-step progress, consistent severity/Observed-vs-Projected labeling, no raw IDs/jargon in headings |
+| `68ff313` | Step 9: demo polish — unified tab flow, persistent context banner, single primary "Run full review" action with genuine per-step progress, consistent severity/Observed-vs-Projected labeling, no raw IDs/jargon in headings |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
