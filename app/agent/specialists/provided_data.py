@@ -17,7 +17,7 @@ from datetime import date
 
 import pandas as pd
 
-from specialists import normalization
+from specialists import generic_ingestion, normalization
 
 def _resolve_provided_dir() -> str:
     """AgentCore Runtime only deploys app/agent (the directory agentcore.json
@@ -392,14 +392,117 @@ QA_CHECKLIST_RULES = [
 ]
 
 
+_CHECKLIST_SHEET_KEYWORDS = ("level", "check", "description")
+
+
+def _checklist_header_score(header_cells) -> int:
+    norm = [re.sub(r"[^a-z]", "", str(c).lower()) for c in header_cells if c is not None]
+    return sum(1 for c in norm for kw in _CHECKLIST_SHEET_KEYWORDS if kw in c)
+
+
+def _best_checklist_header(raw: pd.DataFrame, scan_rows: int = 10) -> tuple:
+    """(header_row_index, score) for the best-looking 'Levels'/'Checklists'
+    header row in the first `scan_rows` rows of one sheet — the real file's
+    header sits on row 2 (index 1), not row 0, so this scans rather than
+    assuming a fixed position."""
+    best_row, best_score = 0, 0
+    for i in range(min(scan_rows, len(raw))):
+        score = _checklist_header_score(list(raw.iloc[i]))
+        if score > best_score:
+            best_row, best_score = i, score
+    return best_row, best_score
+
+
+def detect_checklist_sheet(sheets: dict) -> dict:
+    """Pick which sheet of a workbook holds the checklist table. A sheet is
+    only a candidate if it has a real header match AND at least one data row
+    below it — otherwise an empty template sheet with a keyword-heavy header
+    could outscore the real data sheet on keyword hits alone."""
+    candidates = []
+    for name, raw in sheets.items():
+        if raw.empty:
+            continue
+        header_row, score = _best_checklist_header(raw)
+        data_rows = len(raw) - header_row - 1
+        if score > 0 and data_rows > 0:
+            candidates.append((name, score, header_row, data_rows))
+    candidates.sort(key=lambda t: (-t[1], -t[3]))
+    if not candidates:
+        return {"sheet": None, "header_row": None, "ambiguous": False, "candidates": []}
+    top_score = candidates[0][1]
+    tied = [c for c in candidates if c[1] == top_score]
+    if len(tied) > 1:
+        return {"sheet": None, "header_row": None, "ambiguous": True, "candidates": candidates}
+    best = candidates[0]
+    return {"sheet": best[0], "header_row": best[2], "ambiguous": False, "candidates": candidates}
+
+
+def parse_qa_checklist_bytes(file_bytes: bytes, filename: str, sheet_name: str | None = None) -> dict:
+    """Parse an uploaded (or bundled) QA checklist workbook into
+    [{"rule_id", "level", "description"}, ...], the same shape the bundled
+    'QA Check List' sheet is parsed into. If `sheet_name` is given, that
+    sheet is used directly (the deterministic bundled-file path); otherwise
+    the sheet is auto-detected by header keywords, falling back to a sheet
+    picker (ambiguous) or a clear mismatch message."""
+    sheets = generic_ingestion.load_all_sheets_raw(file_bytes, filename)
+    sheets_available = [s for s in sheets if s is not None]
+    empty = {"sheet_used": None, "sheets_available": sheets_available, "ambiguous": False, "candidates": [], "rules": []}
+
+    if sheet_name is not None:
+        if sheet_name not in sheets:
+            return {**empty, "status": "error", "error": f"Sheet {sheet_name!r} not found."}
+        chosen = sheet_name
+        header_row, score = _best_checklist_header(sheets[chosen])
+        ambiguous, candidates = False, []
+        if score == 0:
+            return {**empty, "status": "mismatch", "sheet_used": chosen,
+                    "error": "This sheet doesn't have the expected 'Levels'/'Checklists' columns."}
+    else:
+        detection = detect_checklist_sheet(sheets)
+        if not detection["candidates"] or detection["ambiguous"]:
+            status = "ambiguous" if detection["ambiguous"] else "mismatch"
+            return {**empty, "status": status, "ambiguous": detection["ambiguous"], "candidates": detection["candidates"],
+                    "error": "Couldn't confidently detect which sheet holds the checklist table."}
+        chosen, header_row = detection["sheet"], detection["header_row"]
+        candidates, ambiguous = detection["candidates"], False
+
+    raw = sheets[chosen]
+    header_cells = list(raw.iloc[header_row])
+    level_col = next((i for i, c in enumerate(header_cells) if "level" in str(c).lower()), None)
+    desc_col = next((i for i, c in enumerate(header_cells)
+                      if any(kw in str(c).lower() for kw in ("check", "description"))), None)
+    if level_col is None or desc_col is None:
+        return {**empty, "status": "mismatch", "sheet_used": chosen, "candidates": candidates,
+                "error": "This sheet doesn't have the expected 'Levels'/'Checklists' columns."}
+
+    body = raw.iloc[header_row + 1:]
+    levels = body[level_col].ffill()
+    descriptions = body[desc_col]
+    rules = []
+    for level, desc in zip(levels, descriptions):
+        if pd.isna(desc) or not str(desc).strip():
+            continue
+        rules.append({
+            "rule_id": len(rules) + 1,
+            "level": str(level).strip() if pd.notna(level) else None,
+            "description": str(desc).strip(),
+        })
+
+    return {"status": "ok", "error": None, "sheet_used": chosen, "sheets_available": sheets_available,
+            "ambiguous": ambiguous, "candidates": candidates, "rules": rules}
+
+
 def load_qa_checklist() -> pd.DataFrame:
-    """Return the real checklist's 48 rules (Advertiser/Campaign/IO/LineItem/Ads).
-    This file is included for completeness/traceability — the rules are hardcoded
-    above (numbered to match the inspection report) because the source sheet
-    stores them as a two-column, header-less level/checklist layout, not a
-    rule_id table.
+    """Parse the real bundled 'QA Check List' sheet's Levels/Checklists
+    layout — the same parser (parse_qa_checklist_bytes) an uploaded
+    replacement checklist goes through. Note: rule EVALUATION
+    (evaluate_checklist_for_match) dispatches on QA_CHECKLIST_RULES's
+    hardcoded rule_id/description text above, independent of this parser.
     """
-    return pd.DataFrame(QA_CHECKLIST_RULES)
+    path = os.path.join(PROVIDED_DIR, QA_CHECKLIST_FILE)
+    with open(path, "rb") as f:
+        result = parse_qa_checklist_bytes(f.read(), QA_CHECKLIST_FILE, sheet_name="QA Check List")
+    return pd.DataFrame(result["rules"])
 
 
 # ---- Matching: media plan line -> DSP insertion order -----------------------

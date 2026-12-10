@@ -18,10 +18,12 @@ bound for overspend in the source file, so spend spikes are an anomaly-
 detection concern (synthetic_monitoring.py), not this deterministic engine.
 """
 import os
+import re
 from datetime import date
 
 import pandas as pd
 
+from specialists import generic_ingestion
 from specialists.provided_data import PROVIDED_DIR  # noqa: F401 — resolves bundled vs local-dev path
 
 PACING_DOC_FILE = "Pacing Sheet_Test.xlsx"
@@ -36,16 +38,124 @@ PACING_THRESHOLDS = "ratio > 0.90 On pace; 0.85-0.90 Caution; < 0.85 Underdelive
 PACING_SOURCE = "Agreed rule: pacing doc (Pacing Sheet_Test.xlsx formula + conditional formatting thresholds)"
 
 
+_PACING_SHEET_KEYWORDS = ("budget", "spend", "pacing")
+
+
+def _pacing_header_score(header_cells) -> int:
+    norm = [re.sub(r"[^a-z]", "", str(c).lower()) for c in header_cells if c is not None]
+    return sum(1 for c in norm for kw in _PACING_SHEET_KEYWORDS if kw in c)
+
+
+def _best_pacing_header(raw: pd.DataFrame, scan_rows: int = 10) -> tuple:
+    best_row, best_score = 0, 0
+    for i in range(min(scan_rows, len(raw))):
+        score = _pacing_header_score(list(raw.iloc[i]))
+        if score > best_score:
+            best_row, best_score = i, score
+    return best_row, best_score
+
+
+def detect_pacing_sheet(sheets: dict) -> dict:
+    """Pick which sheet of a workbook holds the pacing table. A sheet is
+    only a candidate if it has a real header match AND at least one data
+    row below it — the real pacing doc has an empty 'Austria' template
+    sheet whose header repeats 'Pacing' many more times than the real
+    'Sweden' data sheet, so keyword-hit count alone would wrongly pick it."""
+    candidates = []
+    for name, raw in sheets.items():
+        if raw.empty:
+            continue
+        header_row, score = _best_pacing_header(raw)
+        data_rows = len(raw) - header_row - 1
+        if score > 0 and data_rows > 0:
+            candidates.append((name, score, header_row, data_rows))
+    candidates.sort(key=lambda t: (-t[1], -t[3]))
+    if not candidates:
+        return {"sheet": None, "header_row": None, "ambiguous": False, "candidates": []}
+    top_score = candidates[0][1]
+    tied = [c for c in candidates if c[1] == top_score]
+    if len(tied) > 1:
+        return {"sheet": None, "header_row": None, "ambiguous": True, "candidates": candidates}
+    best = candidates[0]
+    return {"sheet": best[0], "header_row": best[2], "ambiguous": False, "candidates": candidates}
+
+
+def _io_id_str(v):
+    if pd.isna(v):
+        return None
+    if isinstance(v, str):
+        try:
+            v = float(v)
+        except ValueError:
+            return v
+    return str(int(v)) if isinstance(v, float) else str(v)
+
+
+def parse_pacing_doc_bytes(file_bytes: bytes, filename: str, sheet_name: str | None = None) -> dict:
+    """Parse an uploaded (or bundled) pacing doc workbook into
+    {io_id: spend_to_date}, the same shape load_pacing_doc_spend() produces
+    from the bundled 'Sweden' sheet. If `sheet_name` is given, that sheet is
+    used directly (the deterministic bundled-file path); otherwise the
+    sheet is auto-detected by header keywords, falling back to a sheet
+    picker (ambiguous) or a clear mismatch message."""
+    sheets = generic_ingestion.load_all_sheets_raw(file_bytes, filename)
+    sheets_available = [s for s in sheets if s is not None]
+    empty = {"sheet_used": None, "sheets_available": sheets_available, "ambiguous": False,
+             "candidates": [], "spend_by_io": {}}
+
+    if sheet_name is not None:
+        if sheet_name not in sheets:
+            return {**empty, "status": "error", "error": f"Sheet {sheet_name!r} not found."}
+        chosen = sheet_name
+        header_row, score = _best_pacing_header(sheets[chosen])
+        ambiguous, candidates = False, []
+        if score == 0:
+            return {**empty, "status": "mismatch", "sheet_used": chosen,
+                    "error": "This sheet doesn't look like a pacing table (no Budget/Spend/Pacing columns)."}
+    else:
+        detection = detect_pacing_sheet(sheets)
+        if not detection["candidates"] or detection["ambiguous"]:
+            status = "ambiguous" if detection["ambiguous"] else "mismatch"
+            return {**empty, "status": status, "ambiguous": detection["ambiguous"], "candidates": detection["candidates"],
+                    "error": "Couldn't confidently detect which sheet holds the pacing table."}
+        chosen, header_row = detection["sheet"], detection["header_row"]
+        candidates, ambiguous = detection["candidates"], False
+
+    raw = sheets[chosen]
+    header_cells = [str(c).strip() if c is not None else "" for c in raw.iloc[header_row]]
+    col_index = {c: i for i, c in enumerate(header_cells)}
+    io_col = next((c for c in header_cells if c.lower() == "io id"), None)
+    spend_col = next((c for c in header_cells if c.lower() == "flight spend"), None)
+    if io_col is None or spend_col is None:
+        return {**empty, "status": "mismatch", "sheet_used": chosen, "candidates": candidates,
+                "error": "This sheet doesn't have the expected 'IO ID'/'Flight Spend' columns."}
+
+    io_series = raw.iloc[header_row + 1:, col_index[io_col]]
+    spend_series = raw.iloc[header_row + 1:, col_index[spend_col]]
+    spend_by_io = {}
+    for io_val, spend_val in zip(io_series, spend_series):
+        io_id = _io_id_str(io_val)
+        if io_id is None:
+            continue
+        spend_by_io[io_id] = None if pd.isna(spend_val) else float(spend_val)
+
+    return {"status": "ok", "error": None, "sheet_used": chosen, "sheets_available": sheets_available,
+            "ambiguous": ambiguous, "candidates": candidates, "spend_by_io": spend_by_io}
+
+
 def load_pacing_doc_spend() -> pd.DataFrame:
     """Read real spend-to-date per Io Id from the pacing doc's 'Sweden' sheet
     — the only file with actual delivery numbers (the SDF export is config
     only). Budget/flight dates are NOT read from here; Phase 1's DSP match
     already established those from the SDF export, and they're identical.
+    Uses the same parser (parse_pacing_doc_bytes) an uploaded replacement
+    pacing doc goes through.
     """
     path = os.path.join(PROVIDED_DIR, PACING_DOC_FILE)
-    sheet = pd.read_excel(path, sheet_name="Sweden")
-    sheet["IO ID"] = sheet["IO ID"].apply(lambda v: None if pd.isna(v) else str(int(v)))
-    return sheet[["IO ID", "Flight Spend"]].rename(columns={"IO ID": "io_id", "Flight Spend": "spend_to_date"})
+    with open(path, "rb") as f:
+        result = parse_pacing_doc_bytes(f.read(), PACING_DOC_FILE, sheet_name="Sweden")
+    spend_by_io = result["spend_by_io"]
+    return pd.DataFrame({"io_id": list(spend_by_io.keys()), "spend_to_date": list(spend_by_io.values())})
 
 
 def _status(ratio: float | None) -> str:
@@ -130,13 +240,18 @@ def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None 
     return rows
 
 
-def run_pacing_check(run_id: str = "provided-files", io_df: pd.DataFrame | None = None) -> dict:
+def run_pacing_check(run_id: str = "provided-files", io_df: pd.DataFrame | None = None,
+                      spend_by_io: dict | None = None) -> dict:
     """Entry point: reuse Phase 1's saved matches, compute live pacing, persist.
 
     io_df lets a caller outside the bundled-provided-files path (the generic
     pipeline, once it's confirmed an uploaded DSP export) pace against that
     uploaded export's own flight/budget data instead of silently re-reading
-    provided_data's hardcoded bundled file."""
+    provided_data's hardcoded bundled file.
+
+    spend_by_io lets a caller substitute an uploaded pacing doc's spend
+    figures (parsed via parse_pacing_doc_bytes) for the bundled pacing doc's
+    'Sweden' sheet — None falls back to load_pacing_doc_spend()."""
     from db import get_conn, init_schema
     from specialists import provided_data
 
@@ -149,7 +264,7 @@ def run_pacing_check(run_id: str = "provided-files", io_df: pd.DataFrame | None 
 
     if io_df is None:
         io_df = provided_data.load_dsp_export()["io"]
-    rows = compute_pacing(matches, io_df)
+    rows = compute_pacing(matches, io_df, spend_by_io=spend_by_io)
 
     conn = get_conn()
     conn.execute("DELETE FROM pacing_results WHERE run_id = ?", [run_id])

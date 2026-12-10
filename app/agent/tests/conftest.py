@@ -155,3 +155,25 @@ def provided_files_bytes():
     with open(os.path.join(PROVIDED_DIR, provided_data.SDF_EXPORT_FILE), "rb") as f:
         dsp_bytes = f.read()
     return mp_bytes, dsp_bytes
+
+
+@pytest.fixture
+def provided_checklist_bytes():
+    """The real bundled QA checklist workbook, as raw bytes — for testing
+    the new Excel checklist uploader's parser against the exact file it's
+    meant to reproduce identically."""
+    from specialists import provided_data
+
+    with open(os.path.join(PROVIDED_DIR, provided_data.QA_CHECKLIST_FILE), "rb") as f:
+        return f.read()
+
+
+@pytest.fixture
+def provided_pacing_bytes():
+    """The real bundled pacing doc workbook, as raw bytes — for testing the
+    new Excel pacing-sheet uploader's parser against the exact file it's
+    meant to reproduce identically."""
+    from specialists import pacing_engine
+
+    with open(os.path.join(PROVIDED_DIR, pacing_engine.PACING_DOC_FILE), "rb") as f:
+        return f.read()

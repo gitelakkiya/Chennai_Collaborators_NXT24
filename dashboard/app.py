@@ -244,6 +244,69 @@ with _tab_map[TAB_UPLOAD]:
         "both workflows, and fills the approval queue — the single primary action for this demo."
     )
 
+    EXCEL_TYPES = ["csv", "xlsx", "xls", "xlsm"]
+
+    def _resolve_uploaded_doc(upload_key: str, label: str, parse_fn, bundled_sheet_name: str,
+                               result_key_name: str, bundled_caption: str):
+        """Shared flow for the QA checklist / pacing sheet uploaders: parse
+        via the same bundled-file parser, auto-detecting the sheet; show a
+        picker if ambiguous; fall back to the bundled copy on no-upload or
+        a structural mismatch. Returns (resolved_result_dict_or_None,
+        using_bundled: bool)."""
+        uploaded = st.file_uploader(label, type=EXCEL_TYPES, key=upload_key)
+        if uploaded is None:
+            st.caption(f"ℹ️ Using bundled {bundled_caption}.")
+            return None, True
+
+        file_bytes = uploaded.getvalue()
+        result = _run_safely(parse_fn, file_bytes, uploaded.name, friendly=f"Could not read {label}.")
+        if result is None:
+            st.caption(f"ℹ️ Using bundled {bundled_caption}.")
+            return None, True
+
+        if result["status"] == "ambiguous":
+            options = [c[0] for c in result["candidates"]] or result["sheets_available"]
+            picked = st.selectbox(
+                f"Multiple sheets in '{uploaded.name}' could be the {bundled_caption} — which one?",
+                options, key=f"{upload_key}-sheet-pick",
+            )
+            result = _run_safely(parse_fn, file_bytes, uploaded.name, sheet_name=picked,
+                                  friendly=f"Could not read {label}.")
+            if result is None or result["status"] != "ok":
+                st.error(f"Sheet '{picked}' doesn't look like a {bundled_caption} either — using the bundled copy.")
+                return None, True
+
+        if result["status"] == "mismatch" or result["status"] == "error":
+            st.error(f"{result['error']} Using the bundled {bundled_caption} instead.")
+            return None, True
+
+        st.success(f"✅ Using '{uploaded.name}' (sheet '{result['sheet_used']}') for the {bundled_caption}.")
+        return result, False
+
+    with st.expander("Use an uploaded QA checklist / pacing sheet instead of the bundled copies", expanded=False):
+        from specialists import pacing_engine as _pacing_engine
+
+        checklist_result, checklist_using_bundled = _resolve_uploaded_doc(
+            "real_checklist_upload", "QA checklist (Excel) — CSV, XLSX, XLS, or XLSM",
+            provided_data.parse_qa_checklist_bytes, "QA Check List", "checklist", "checklist",
+        )
+        if checklist_result is not None:
+            st.caption(f"{len(checklist_result['rules'])} row(s) parsed (shown for traceability — rule "
+                       "evaluation always uses the agreed 48-rule checklist, never free text from a file).")
+            st.dataframe(pd.DataFrame(checklist_result["rules"]), hide_index=True, height=180)
+
+        pacing_result_upload, pacing_using_bundled = _resolve_uploaded_doc(
+            "real_pacing_upload", "Pacing sheet (Excel) — CSV, XLSX, XLS, or XLSM",
+            _pacing_engine.parse_pacing_doc_bytes, "Sweden", "pacing sheet", "pacing sheet",
+        )
+        st.session_state["real_pacing_spend_by_io"] = (
+            None if pacing_using_bundled else pacing_result_upload["spend_by_io"]
+        )
+        if pacing_result_upload is not None:
+            st.caption(f"{len(pacing_result_upload['spend_by_io'])} IO(s) with spend parsed from "
+                       f"'{pacing_result_upload['sheet_used']}' — will be used instead of the bundled pacing "
+                       "sheet when you click \"Run full review\" below.")
+
     if st.button("▶️ Run full review", type="primary"):
         summary = {}
         with st.status("Running full review...", expanded=True) as status:
@@ -259,7 +322,11 @@ with _tab_map[TAB_UPLOAD]:
 
                 st.write("**Step 2/4 — Pacing check:** applying the agreed pacing doc's formula/thresholds...")
                 from specialists import pacing_engine, synthetic_monitoring
-                pacing_result = _run_safely(pacing_engine.run_pacing_check, friendly="Could not run the pacing check.")
+                pacing_result = _run_safely(
+                    pacing_engine.run_pacing_check,
+                    spend_by_io=st.session_state.get("real_pacing_spend_by_io"),
+                    friendly="Could not run the pacing check.",
+                )
                 if pacing_result is None:
                     status.update(label="Full review failed at step 2 (pacing)", state="error")
                 else:
@@ -373,8 +440,10 @@ with _tab_map[TAB_UPLOAD]:
             edited.append({**m, "matched_column": None if chosen == NONE_OPTION else chosen})
         return edited
 
-    mp_upload = st.file_uploader("Media plan (any layout) — CSV or XLSX", key="generic_mp_upload")
-    dsp_upload = st.file_uploader("DSP export (any layout) — CSV or XLSX", key="generic_dsp_upload")
+    mp_upload = st.file_uploader("Media plan (any layout) — CSV, XLSX, XLS, or XLSM",
+                                  type=EXCEL_TYPES, key="generic_mp_upload")
+    dsp_upload = st.file_uploader("DSP export (any layout) — CSV, XLSX, XLS, or XLSM",
+                                   type=EXCEL_TYPES, key="generic_dsp_upload")
     checklist_upload = st.file_uploader(
         "QA checklist (optional) — CSV, columns: rule_id, field, compare_field, check_type, param, severity, description",
         type="csv", key="generic_checklist_upload",

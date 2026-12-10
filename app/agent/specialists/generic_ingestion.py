@@ -118,7 +118,7 @@ def load_tabular_file(file_like, filename: str, sheet_name: str | None = None) -
     ext = os.path.splitext(filename)[1].lower()
     sheets_available = [None]
 
-    if ext in (".xlsx", ".xls"):
+    if ext in (".xlsx", ".xls", ".xlsm"):
         xl = pd.ExcelFile(file_like)
         sheets_available = xl.sheet_names
         candidates = [sheet_name] if sheet_name else sheets_available
@@ -139,7 +139,7 @@ def load_tabular_file(file_like, filename: str, sheet_name: str | None = None) -
         sheet_used = None
         header_row = detect_header_row(raw)
     else:
-        raise ValueError(f"Unsupported file type: {ext or '(none)'} — expected .csv, .xlsx, or .xls")
+        raise ValueError(f"Unsupported file type: {ext or '(none)'} — expected .csv, .xlsx, .xls, or .xlsm")
 
     cols = _merge_multirow_header(raw, header_row)
     body = raw.iloc[header_row + 1:].copy()
@@ -161,3 +161,18 @@ def load_uploaded_bytes(raw_bytes: bytes, filename: str, sheet_name: str | None 
     """Same as load_tabular_file, for an in-memory upload (Streamlit gives
     bytes via .getvalue(), not a reusable file handle)."""
     return load_tabular_file(io.BytesIO(raw_bytes), filename, sheet_name=sheet_name)
+
+
+def load_all_sheets_raw(file_bytes: bytes, filename: str) -> dict:
+    """Load every sheet of a csv/xlsx/xls/xlsm file as a raw (header=None)
+    DataFrame, keyed by sheet name (a CSV has a single sheet, keyed None).
+    Used by sheet-auto-detection logic that needs to score multiple sheets
+    against each other before picking one — the header row isn't assumed
+    to be row 0."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext == ".csv":
+        return {None: pd.read_csv(io.BytesIO(file_bytes), header=None)}
+    if ext in (".xlsx", ".xls", ".xlsm"):
+        xl = pd.ExcelFile(io.BytesIO(file_bytes))
+        return {name: xl.parse(sheet_name=name, header=None) for name in xl.sheet_names}
+    raise ValueError(f"Unsupported file type: {ext or '(none)'} — expected .csv, .xlsx, .xls, or .xlsm")
