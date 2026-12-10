@@ -561,6 +561,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "bedrock-agentcore", extra = ["strands-agents"] },
+    { name = "boto3" },
     { name = "botocore", extra = ["crt"] },
     { name = "duckdb" },
     { name = "openpyxl" },
@@ -574,6 +575,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "bedrock-agentcore", extras = ["strands-agents"], specifier = ">=1.18.1,<2.0.0" },
+    { name = "boto3", specifier = "~=1.43.0" },
     { name = "botocore", extras = ["crt"], specifier = "~=1.43.0" },
     { name = "duckdb", specifier = "~=1.1.0" },
     { name = "openpyxl", specifier = "~=3.1.0" },

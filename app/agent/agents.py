@@ -5,8 +5,8 @@ tools directly.
 """
 from strands import Agent, tool
 
-from model.load import load_model
-from specialists import qa, monitoring, governance, evaluation, provided_data, pacing_engine, synthetic_monitoring
+from model.load import load_model, load_explain_model
+from specialists import qa, monitoring, governance, evaluation, provided_data, pacing_engine, synthetic_monitoring, real_governance
 from specialists.data_tools import generate_campaign_data, get_dashboard_snapshot
 
 
@@ -165,6 +165,112 @@ def governance_specialist(request: str) -> str:
     return str(governance_agent(request))
 
 
+# ---- Phase 3: real-data governance tools (brief's named tool set) ----------
+# PROJECT_BRIEF.md names these directly on the orchestrator: qa_check,
+# pacing_check, anomaly_detect, recommend_action, explain_finding,
+# submit_for_approval, log_decision. These wrap the same deterministic
+# engines used by the Real Data QA/Monitoring tabs — rules decide, the LLM
+# only explains or recommends (never decides pass/fail itself).
+
+@tool
+def qa_check() -> dict:
+    """Ingest the real client files and run the 48-rule pre-launch QA
+    checklist against every matched media plan line (Workflow 1)."""
+    return provided_data.ingest_provided_files()
+
+
+@tool
+def pacing_check() -> dict:
+    """Apply the pacing doc's own formula/thresholds to real DSP delivery vs
+    the media plan's budget and flight dates, for every matched line
+    (Workflow 2, pacing half). Requires qa_check to have run first."""
+    return pacing_engine.run_pacing_check()
+
+
+@tool
+def anomaly_detect() -> dict:
+    """Generate SYNTHETIC daily delivery history and detect anomalies with a
+    rolling z-score + Isolation Forest (Workflow 2, anomaly half). Requires
+    qa_check to have run first."""
+    return synthetic_monitoring.run_monitoring()
+
+
+@tool
+def recommend_action(io_id: str, anomaly_type: str) -> dict:
+    """Get a fresh Sonnet-generated likely cause + recommended action for one
+    grouped monitoring finding, identified by its Io Id and anomaly type
+    (e.g. 'spend_spike'). Requires anomaly_detect to have run first."""
+    from db import get_conn
+
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM monitoring_findings WHERE io_id = ? AND anomaly_type = ?",
+        [io_id, anomaly_type],
+    ).fetchdf()
+    conn.close()
+    if row.empty:
+        return {"status": "not_found", "io_id": io_id, "anomaly_type": anomaly_type}
+    finding = row.iloc[0].to_dict()
+    import json as _json
+    finding["evidence_days"] = _json.loads(finding["evidence_days"])
+    return synthetic_monitoring.recommend_action(finding)
+
+
+@tool
+def explain_finding(queue_id: str) -> str:
+    """Explain one approval-queue item (QA fail or monitoring finding) in
+    one or two plain-language sentences for a non-technical reviewer, using
+    the cheapest model (Haiku) since this only explains — it never decides.
+    """
+    items = real_governance.list_queue()
+    item = next((i for i in items if i["queue_id"] == queue_id), None)
+    if item is None:
+        return f"No queue item found with id {queue_id}."
+
+    agent = Agent(
+        model=load_explain_model(),
+        system_prompt=(
+            "You explain campaign QA/monitoring findings to a non-technical "
+            "stakeholder in 1-2 plain sentences. No jargon, no markdown."
+        ),
+    )
+    prompt = (
+        f"Source: {item['source']}. Line item: {item['line_item']}. "
+        f"Finding: {item['finding']}. Evidence: {item['evidence']}. "
+        f"Proposed change: {item['proposed_change']}. Risk tier: {item['risk_tier']}."
+    )
+    return str(agent(prompt))
+
+
+@tool
+def submit_for_approval() -> dict:
+    """Push every current QA fail and monitoring finding into the single
+    approval queue as a proposed action (source, line item, finding,
+    evidence, proposed change, expected impact, risk tier). Idempotent — a
+    human's prior decision on an item is never overwritten. Nothing is
+    applied without a human decision via log_decision."""
+    return real_governance.submit_all_proposals(actor="copilot")
+
+
+@tool
+def log_decision(queue_id: str, approve: bool, reason: str) -> dict:
+    """Record a human's Approve/Reject decision on an approval-queue item,
+    with a mandatory reason, and write it to the DynamoDB audit log. Only
+    call this on an explicit human instruction relayed through chat — never
+    decide on your own. Approving only marks the item 'Approved - ready to
+    apply'; nothing is pushed to the live DSP."""
+    return real_governance.decide(queue_id, approve, reason)
+
+
+@tool
+def run_full_review() -> dict:
+    """Run both workflows end to end for the real client files — QA ingest
+    and match, pacing, synthetic anomaly detection — and fill the approval
+    queue from the results. Equivalent to calling qa_check, pacing_check,
+    anomaly_detect, and submit_for_approval in sequence."""
+    return real_governance.run_full_review()
+
+
 # ---- Evaluation specialist ---------------------------------------------------
 
 @tool
@@ -218,4 +324,13 @@ SPECIALIST_TOOLS = [
     monitoring_specialist,
     governance_specialist,
     evaluation_specialist,
+    # Phase 3: real-data path, named directly on the orchestrator per PROJECT_BRIEF.md
+    qa_check,
+    pacing_check,
+    anomaly_detect,
+    recommend_action,
+    explain_finding,
+    submit_for_approval,
+    log_decision,
+    run_full_review,
 ]

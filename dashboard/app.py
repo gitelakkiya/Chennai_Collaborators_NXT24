@@ -11,7 +11,7 @@ import pandas as pd
 
 from db import get_conn, init_schema
 import synthetic_data
-from specialists import qa, monitoring, governance, evaluation, upload, provided_data
+from specialists import qa, monitoring, governance, evaluation, upload, provided_data, real_governance
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
 COLOR_BUDGET = "#f47230"      # orange
@@ -189,6 +189,22 @@ with st.sidebar:
             f"were actually purchased; matched against {r['dsp_insertion_orders']} DSP insertion order(s)."
         )
 
+    st.caption(
+        "Or run both workflows end to end (QA, pacing, synthetic anomaly "
+        "detection) and fill the approval queue in one step:"
+    )
+    if st.button("▶️ Run full review", type="primary"):
+        with st.spinner("Running QA, pacing, and anomaly detection, then filling the approval queue..."):
+            st.session_state["full_review_result"] = real_governance.run_full_review()
+        st.rerun()
+    if "full_review_result" in st.session_state:
+        r = st.session_state["full_review_result"]
+        st.success(
+            f"QA: {r['qa']['fails']} fail(s) · Pacing: {r['pacing']['lines_checked']} line(s) checked · "
+            f"Monitoring: {r['monitoring']['findings']} finding(s) · "
+            f"Queue: {r['approval_queue']['newly_queued']} new, {r['approval_queue']['already_queued']} already queued."
+        )
+
     st.divider()
     st.header("Or: use sample data")
     num_li = st.slider("Line items", 3, 10, 6)
@@ -216,6 +232,7 @@ def has_real_monitoring() -> bool:
 
 tabs = ["Real Data QA"] if has_real_data() else []
 tabs += ["Real Data Monitoring"] if has_real_data() else []
+tabs += ["Approval Queue", "Audit Log"] if has_real_data() else []
 tabs += ["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation", "Copilot Chat"]
 _tab_objs = st.tabs(tabs)
 _tab_map = dict(zip(tabs, _tab_objs))
@@ -501,6 +518,101 @@ if has_real_data():
                                     f"(synthetic_daily_history, Io Id {f['io_id']})")
                         st.markdown(f"**Likely cause:** {f['likely_cause']}")
                         st.markdown(f"**Recommended action:** {f['recommended_action']}")
+
+# ---- Approval Queue (Phase 3) -----------------------------------------------
+if has_real_data():
+    with _tab_map["Approval Queue"]:
+        st.caption(
+            "One queue for every QA fail (Workflow 1) and every monitoring "
+            "recommendation (Workflow 2). Nothing changes without a human "
+            "decision here — approving only marks an item \"Approved - ready "
+            "to apply\"; nothing is pushed to the live DSP. Every decision "
+            "requires a reason and is written to the DynamoDB audit log."
+        )
+        try:
+            queue = real_governance.list_queue()
+        except Exception as e:
+            queue = None
+            st.error(f"Could not reach the DynamoDB approval queue: {e}")
+
+        if queue is not None:
+            pending = [i for i in queue if i["status"] == real_governance.STATUS_PENDING]
+            decided = [i for i in queue if i["status"] != real_governance.STATUS_PENDING]
+
+            t1, t2, t3, t4 = st.columns(4)
+            t1.metric("Pending", len(pending))
+            t2.metric("Senior approval required", sum(1 for i in pending if i["risk_tier"] == "Senior approval required"))
+            t3.metric("Approved", sum(1 for i in queue if i["status"] == real_governance.STATUS_APPROVED))
+            t4.metric("Rejected", sum(1 for i in queue if i["status"] == real_governance.STATUS_REJECTED))
+
+            st.subheader(f"Pending — {len(pending)}")
+            if not pending:
+                st.success("Nothing pending. Click \"Run full review\" in the sidebar to (re)fill the queue.")
+            for item in pending:
+                tier_color = STATUS_CRITICAL if item["risk_tier"] == "Senior approval required" else STATUS_WARNING
+                with st.container(border=True):
+                    st.markdown(
+                        f"**{item['source']}** · {item['line_item']} · "
+                        f"<span style='color:{tier_color}'>● {item['risk_tier']}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(item["risk_reason"])
+                    st.markdown(f"**Finding:** {item['finding']}")
+                    cc1, cc2 = st.columns(2)
+                    cc1.markdown(f"**Expected:** {item['expected']}")
+                    cc2.markdown(f"**Actual:** {item['actual']}")
+                    st.markdown(f"**Evidence:** {item['evidence']}")
+                    st.markdown(f"**Proposed change:** {item['proposed_change']}")
+                    st.markdown(f"**Expected impact:** {item['expected_impact']}")
+                    reason = st.text_input("Reason (required to approve or reject)", key=f"reason-{item['queue_id']}")
+                    cc3, cc4 = st.columns(2)
+                    if cc3.button("✅ Approve", key=f"approve-{item['queue_id']}", disabled=not reason.strip()):
+                        real_governance.decide(item["queue_id"], True, reason)
+                        st.rerun()
+                    if cc4.button("❌ Reject", key=f"reject-{item['queue_id']}", disabled=not reason.strip()):
+                        real_governance.decide(item["queue_id"], False, reason)
+                        st.rerun()
+
+            st.divider()
+            st.subheader(f"Decided — {len(decided)}")
+            with st.expander(f"Show {len(decided)} decided item(s)"):
+                if decided:
+                    st.dataframe(
+                        pd.DataFrame(decided)[["queue_id", "source", "line_item", "finding", "risk_tier",
+                                                "status", "reason", "actor", "decided_at"]],
+                        use_container_width=True, hide_index=True,
+                    )
+                else:
+                    st.info("No decisions recorded yet.")
+
+# ---- Audit Log (Phase 3) -----------------------------------------------------
+if has_real_data():
+    with _tab_map["Audit Log"]:
+        st.caption(
+            "Every proposal and every Approve/Reject decision, written to "
+            "DynamoDB (timestamp, actor, source file, finding, evidence, "
+            "proposed action, decision, reason) — filterable and exportable."
+        )
+        try:
+            log = real_governance.list_audit_log()
+        except Exception as e:
+            log = None
+            st.error(f"Could not reach the DynamoDB audit log: {e}")
+
+        if log is not None:
+            if not log:
+                st.info("No audit entries yet — run full review or make a decision in the Approval Queue tab.")
+            else:
+                log_df = pd.DataFrame(log)[["timestamp", "actor", "source_file", "finding_id",
+                                             "decision", "reason", "proposed_action", "evidence"]]
+                decisions = sorted(log_df["decision"].unique())
+                picked = st.multiselect("Filter by decision", decisions, default=decisions)
+                filtered = log_df[log_df["decision"].isin(picked)]
+                st.dataframe(filtered, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "⬇️ Export to CSV", filtered.to_csv(index=False),
+                    file_name="campaignqa_audit_log.csv", mime="text/csv",
+                )
 
 # ---- Overview ---------------------------------------------------------------
 with tab_overview:
