@@ -1,0 +1,166 @@
+"""Regression tests for the deterministic performance-monitoring agent
+(specialists/monitoring.py): daily metrics with missing optional data,
+each anomaly detector against a known-answer fixture, consecutive-day
+incident grouping, severity/money-at-risk, recommendations, and
+precision/recall evaluation against a labelled replay.
+"""
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from specialists import agency_pacing, monitoring
+
+AS_OF = date(2026, 1, 20)
+
+
+def _campaign(account="Acme", platform="DV360", **kw):
+    row = {"account": account, "platform": platform, "io_id": None, "market": "SE",
+           "start_date": date(2026, 1, 1), "end_date": date(2026, 1, 31), "total_budget": 3100.0}
+    row.update(kw)
+    return row
+
+
+def _perf(rows):
+    return pd.DataFrame(rows)
+
+
+def test_compute_daily_metrics_handles_missing_optional_columns():
+    df = agency_pacing.normalize_spend(_perf([
+        {"market": "SE", "day": date(2026, 1, 1), "account": "Acme", "cost": 100.0, "platform": "DV360"},
+    ]))
+    metrics = monitoring.compute_daily_metrics(df)
+    assert metrics.iloc[0]["ctr"] is None
+    assert metrics.iloc[0]["cpc"] is None
+    assert metrics.iloc[0]["cpa"] is None
+
+
+def test_spend_spike_detected_and_grouped_into_one_incident():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    spikes = [i for i in incidents if i["anomaly_type"] == "spend_spike"]
+    assert len(spikes) == 1
+    assert spikes[0]["days_affected"] == 2
+    assert spikes[0]["first_date"] == date(2026, 1, 8)
+    assert spikes[0]["last_date"] == date(2026, 1, 9)
+    assert spikes[0]["money_at_risk"] > 0
+
+
+def test_spend_drop_detected_when_cost_falls_well_below_baseline():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows.append({"market": "SE", "day": date(2026, 1, 8), "account": "Acme", "cost": 10.0, "platform": "DV360"})
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    drops = [i for i in incidents if i["anomaly_type"] == "spend_drop"]
+    assert len(drops) == 1
+    assert drops[0]["peak_value"] == 10.0
+
+
+def test_zero_spend_on_a_live_flight_is_flagged_as_a_drop():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows.append({"market": "SE", "day": date(2026, 1, 8), "account": "Acme", "cost": 0.0, "platform": "DV360"})
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    assert any(i["anomaly_type"] == "spend_drop" and i["peak_value"] == 0.0 for i in incidents)
+
+
+def test_insufficient_baseline_history_produces_no_false_flags():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 3)]
+    rows.append({"market": "SE", "day": date(2026, 1, 3), "account": "Acme", "cost": 900.0, "platform": "DV360"})
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    assert incidents == []
+
+
+def test_tracking_failure_flagged_when_clicks_normal_but_conversions_drop_to_zero():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360",
+              "impressions": 10000, "clicks": 100, "conversions": 10} for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360",
+              "impressions": 10000, "clicks": 100, "conversions": 0} for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    failures = [i for i in incidents if i["anomaly_type"] == "tracking_failure"]
+    assert len(failures) == 1
+    assert failures[0]["days_affected"] == 2
+
+
+def test_ctr_anomaly_flagged_on_a_large_ctr_drop_vs_baseline():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360",
+              "impressions": 10000, "clicks": 200} for d in range(1, 8)]  # 2% CTR baseline
+    rows.append({"market": "SE", "day": date(2026, 1, 8), "account": "Acme", "cost": 100.0, "platform": "DV360",
+                  "impressions": 10000, "clicks": 50})  # 0.5% CTR — a 75% drop
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    assert any(i["anomaly_type"] == "ctr_anomaly" for i in incidents)
+
+
+def test_cpa_anomaly_flagged_on_a_large_cpa_spike_vs_baseline():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360",
+              "conversions": 10} for d in range(1, 8)]  # CPA 10 baseline
+    rows.append({"market": "SE", "day": date(2026, 1, 8), "account": "Acme", "cost": 100.0, "platform": "DV360",
+                  "conversions": 2})  # CPA 50 — 5x baseline
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    assert any(i["anomaly_type"] == "cpa_anomaly" for i in incidents)
+
+
+def test_ctr_anomaly_falls_back_to_target_ctr_with_short_history():
+    rows = [{"market": "SE", "day": date(2026, 1, 1), "account": "Acme", "cost": 100.0, "platform": "DV360",
+              "impressions": 10000, "clicks": 50}]  # 0.5% CTR, way below a 3% target
+    incidents = monitoring.detect_monitoring_anomalies(
+        [_campaign(target_ctr=0.03)], _perf(rows), AS_OF)
+    assert any(i["anomaly_type"] == "ctr_anomaly" for i in incidents)
+
+
+def test_underdelivery_incident_built_from_pacing_rows_not_a_separate_detector():
+    setup = pd.DataFrame([{
+        "account": "SlowBurn", "platform": "DV360", "start_date": date(2026, 1, 1),
+        "end_date": date(2026, 1, 10), "total_budget": 1000.0,
+    }])
+    spend = pd.DataFrame([
+        {"market": "SE", "day": date(2026, 1, d), "account": "SlowBurn", "cost": 20.0, "platform": "DV360"}
+        for d in range(1, 7)
+    ])
+    pacing = agency_pacing.compute_pacing_table(setup, spend, as_of=date(2026, 1, 6))
+    incidents = monitoring.build_underdelivery_incidents(pacing["rows"])
+    assert len(incidents) == 1
+    assert incidents[0]["anomaly_type"] == "underdelivery"
+    assert incidents[0]["money_at_risk"] > 0
+
+
+def test_recommendations_include_cause_action_and_expected_impact():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    recs = monitoring.build_monitoring_recommendations(incidents)
+    assert len(recs) == 1
+    assert "baseline" in recs[0]["cause"].lower() or "likely cause" in recs[0]["cause"].lower()
+    assert "Acme" in recs[0]["proposed_change"]
+    assert "money at risk" in recs[0]["expected_impact"].lower()
+
+
+def test_evaluate_against_labels_computes_precision_and_recall():
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+    labels = pd.DataFrame([
+        {"account": "Acme", "date": "2026-01-08", "anomaly_type": "spend_spike"},
+        {"account": "Acme", "date": "2026-01-09", "anomaly_type": "spend_spike"},
+        {"account": "Beta", "date": "2026-01-15", "anomaly_type": "cpa_anomaly"},  # a miss — never detected
+    ])
+    result = monitoring.evaluate_against_labels(incidents, labels)
+    assert result["status"] == "evaluated on labelled replay"
+    assert result["by_type"]["spend_spike"]["precision"] == pytest.approx(1.0)
+    assert result["by_type"]["spend_spike"]["recall"] == pytest.approx(1.0)
+    assert len(result["missed"]) == 1
+    assert result["missed"][0]["account"] == "beta"
+
+
+def test_evaluate_against_labels_with_no_labels_is_explicit_not_fabricated():
+    result = monitoring.evaluate_against_labels([], None)
+    assert result["status"] == "no_labels"
+    assert result["by_type"] == {}
