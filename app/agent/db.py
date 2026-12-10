@@ -84,6 +84,9 @@ def init_schema():
             actual VARCHAR,
             evidence VARCHAR,
             source VARCHAR,
+            severity VARCHAR,
+            fix VARCHAR,
+            unlocked_by VARCHAR,
             mp_row_id VARCHAR,
             io_id BIGINT,
             match_confidence DOUBLE

@@ -298,9 +298,83 @@ def _presence(value) -> bool:
     return s not in ("", "nan", "None")
 
 
-def _finding(rule: dict, status: str, expected, actual, evidence: str) -> dict:
+# Severity assigned to a rule if it fails. Rules not listed default to "medium".
+_SEVERITY_HINTS = {
+    10: "high", 11: "high", 15: "high", 16: "high",  # budget / budget type / flight dates
+    27: "high", 38: "high",                           # brand safety / bidding strategy missing
+    40: "high", 44: "high", 45: "high", 46: "high",   # creative/ad/landing-page missing or broken
+    48: "high",                                        # wrong ad format — campaign won't deliver as bought
+    9: "medium", 12: "medium", 13: "medium", 19: "medium",
+    21: "medium", 22: "medium", 35: "medium", 43: "medium", 47: "medium",
+}
+
+# Suggested fix shown only when a rule fails. Rules not listed default to a
+# generic "review and correct" message.
+_FIX_HINTS = {
+    9: "Activate the Insertion Order in DV360.",
+    10: "Update the IO's Budget Segment amount to match the agreed media plan budget.",
+    11: "Change Budget Type to Amount (currency) to match the client's currency-denominated brief.",
+    12: "Set a Kpi Type on the IO so delivery can be optimized.",
+    13: "Set both Kpi Type and Kpi Value on the IO.",
+    15: "Correct the IO's flight Start Date to match the agreed media plan.",
+    16: "Correct the IO's flight End Date to match the agreed media plan.",
+    19: "Enable frequency capping on the IO per the agreed frequency.",
+    21: "Activate the Line Item in DV360.",
+    22: "Add Inventory Source Targeting (Include, or Authorized Seller Options) to the line item.",
+    27: "Set a Brand Safety Sensitivity Setting on the line item.",
+    35: "Attach Conversion Floodlight Activity Ids and a Primary Attribution Model to the line item.",
+    38: "Set a Bid Strategy Type and Value on the line item.",
+    40: "Assign at least one creative to the line item's ad group.",
+    43: "Enable frequency capping on the line item per the agreed frequency.",
+    44: "Fix the missing/malformed Landing Page URL on the assigned ad(s).",
+    45: "Assign at least one ad to the ad group.",
+    46: "Fix the missing/malformed Landing Page URL on the assigned ad(s).",
+    47: "Fill in Headline/Description text on the assigned ad(s).",
+}
+
+# Shown only when status is "cant_check" — framed as what extra data would
+# unlock the check, for the dashboard's "Data gaps" section.
+_UNLOCK_HINTS = {
+    1: "A structured Advertiser/Client field in the media brief or SDF export (currently only embedded in free-text naming).",
+    2: "A Campaign-level sheet in the SDF export (this export only has Campaign Id, no Campaign-level settings).",
+    3: "A Campaign-level sheet in the SDF export.",
+    4: "A Campaign-level sheet in the SDF export.",
+    5: "A Campaign-level sheet in the SDF export.",
+    6: "A Campaign-level sheet in the SDF export, plus a target-location field in the media brief.",
+    7: "A Campaign-level sheet in the SDF export.",
+    8: "A Campaign-level sheet in the SDF export.",
+    14: "An expected pacing style (Even/Ahead) column in the media brief.",
+    17: "A target-location field in the media brief.",
+    18: "An age/gender targeting field in the media brief.",
+    19: "A real value in the media brief's Frequency/week cell (currently the unfilled placeholder 'write in frequency').",
+    20: "A Guaranteed/PMP deal-type expectation in the media brief to compare against the IO's subtype.",
+    23: "An expected pacing style (Even/Ahead) column in the media brief.",
+    24: "Per-line-item Budget Amount in the DSP export (this export only sets budget at IO level).",
+    25: "A target-location field in the media brief.",
+    26: "Demographic/language/keyword/category targeting fields in the media brief.",
+    28: "Confirmation from the trafficker on whether empty audience targeting is intentional (no restriction) or missing.",
+    31: "A device-targeting field in the media brief.",
+    32: "Realized delivery/reporting data (Avg CPM) — this SDF export is setup config only, not delivery.",
+    33: "A day-parting requirement in the media brief.",
+    34: "A field in the SDF export distinguishing Post-View vs Post-Click Floodlight settings.",
+    36: "Expected Revenue Model / Partner Cost terms in the media brief.",
+    37: "An expected Inventory Source / Exchange / Deal ID list in the media brief.",
+    39: "Confirmation from the trafficker on whether empty Apps/URL targeting is intentional.",
+    41: "A creative-optimization-settings field — not present in this SDF export.",
+    42: "An Audience Recency Targeting field — not present in this SDF export.",
+    47: "Confirmation on whether Headline/Description are required for this ad type (e.g. some video ads don't need them).",
+}
+_UNLOCK_NO_MATCH = (
+    "The actual DSP insertion order for this media plan line (no export row matched above the "
+    f"{MATCH_CONFIDENCE_THRESHOLD:.0%} confidence threshold) — every rule for this line is blocked on that."
+)
+
+
+def _finding(rule: dict, status: str, expected, actual, evidence: str,
+             fix: str | None = None) -> dict:
+    rid = rule["rule_id"]
     return {
-        "rule_id": rule["rule_id"],
+        "rule_id": rid,
         "level": rule["level"],
         "description": rule["description"],
         "status": status,  # pass | fail | cant_check
@@ -308,6 +382,11 @@ def _finding(rule: dict, status: str, expected, actual, evidence: str) -> dict:
         "actual": actual,
         "evidence": evidence,
         "source": "Agreed rule",  # every rule here comes from the real checklist file
+        "severity": _SEVERITY_HINTS.get(rid, "medium") if status == "fail" else None,
+        "fix": (fix or _FIX_HINTS.get(rid, "Review and correct this setting in DV360.")) if status == "fail" else None,
+        "unlocked_by": (_UNLOCK_NO_MATCH if evidence and "no DSP insertion order matched" in evidence
+                         else _UNLOCK_HINTS.get(rid, "A clearer source for this field — not available in the current files."))
+                        if status == "cant_check" else None,
     }
 
 
@@ -526,8 +605,10 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
                 actual_fmts = ag_rows["Video Ad Format"].dropna().tolist()
                 expected_tokens = _tokens(expected_fmt)
                 ok = any(expected_tokens & _tokens(fmt) for fmt in actual_fmts) if actual_fmts else False
+                fix = (f"Change the Ad Group's Video Ad Format from {actual_fmts} to match the media "
+                       f"plan's '{expected_fmt}' format.") if not ok else None
                 findings.append(_finding(rule, "pass" if ok else "fail", expected_fmt, actual_fmts,
-                                 f"{evidence_mp} Format/Targeting vs SDF-AdGroups Video Ad Format"))
+                                 f"{evidence_mp} Format/Targeting vs SDF-AdGroups Video Ad Format", fix=fix))
 
     return findings
 
@@ -606,11 +687,12 @@ def ingest_provided_files() -> dict:
         )
     for f in result["findings"]:
         conn.execute(
-            "INSERT INTO provided_qa_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO provided_qa_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [f["rule_id"], f["level"], f["description"], f["status"],
              str(f["expected"]) if f["expected"] is not None else None,
              str(f["actual"]) if f["actual"] is not None else None,
-             f["evidence"], f["source"], f["mp_row_id"],
+             f["evidence"], f["source"], f.get("severity"), f.get("fix"), f.get("unlocked_by"),
+             f["mp_row_id"],
              int(f["io_id"]) if pd.notna(f["io_id"]) else None,
              float(f["match_confidence"]) if pd.notna(f["match_confidence"]) else None],
         )

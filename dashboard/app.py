@@ -221,18 +221,105 @@ tab_chat = _tab_map["Copilot Chat"]
 # ---- Real Data QA (Phase 1) --------------------------------------------------
 if has_real_data():
     with _tab_map["Real Data QA"]:
-        st.subheader("Media plan ↔ DSP insertion order matches")
-        st.caption(
-            "Every media plan line that was actually purchased ($0-budget options are "
-            "excluded), with the DSP insertion order it was matched to, a confidence "
-            "score, and the exact method used — verify before trusting any finding below."
-        )
         conn = get_conn()
         matches = conn.execute(
             "SELECT * FROM provided_mp_dsp_match ORDER BY confidence DESC NULLS LAST"
         ).fetchdf()
         findings = conn.execute("SELECT * FROM provided_qa_findings").fetchdf()
         conn.close()
+
+        purchased = matches[matches["planned_budget"] > 0]
+        unmatched_lines = purchased[purchased["io_id"].isna()]
+        unmatched_mp_ids = set(unmatched_lines["mp_row_id"])
+        lines_matched = lines_with_findings = findings[~findings["mp_row_id"].isin(unmatched_mp_ids)]["mp_row_id"].nunique()
+
+        fails = findings[findings["status"] == "fail"].copy()
+        passes = findings[findings["status"] == "pass"].copy()
+        gaps = findings[findings["status"] == "cant_check"].copy()
+        # "No matched DSP record" blocks all 48 rules for an unmatched line for a
+        # different reason than a real data gap (missing field in a file we do
+        # have) — that's already covered by the "Unmatched MP lines" tile and the
+        # match table, so it's excluded here to keep one row per genuine data gap.
+        gaps_matched = gaps[~gaps["mp_row_id"].isin(unmatched_mp_ids)]
+        gap_groups = (
+            gaps_matched.groupby(["rule_id", "level", "description", "unlocked_by"])["mp_row_id"]
+            .nunique().reset_index(name="lines_affected")
+        ) if not gaps_matched.empty else gaps_matched
+
+        # ---- Summary tiles ----
+        t1, t2, t3, t4 = st.columns(4)
+        t1.metric("Fails", len(fails))
+        t2.metric("Passes", len(passes))
+        t3.metric("Data gaps", len(gap_groups))
+        t4.metric("Unmatched MP lines", len(unmatched_lines))
+
+        # ---- 1. Fails first, as the headline ----
+        st.subheader(f"🔴 Failures — {len(fails)} need a fix before launch")
+        if fails.empty:
+            st.success("No failures — every checkable rule passed.")
+        else:
+            severity_rank = {"high": 0, "medium": 1, "low": 2}
+            fails["_rank"] = fails["severity"].map(severity_rank).fillna(1)
+            fails = fails.sort_values(["_rank", "rule_id"])
+            for _, row in fails.iterrows():
+                color = STATUS_CRITICAL if row["severity"] == "high" else STATUS_WARNING
+                with st.container(border=True):
+                    st.markdown(
+                        f"<span style='color:{color}'>● {row['severity'].upper()}</span> "
+                        f"**Rule {row['rule_id']} ({row['level']})** — {row['description']} "
+                        f"· line `{row['mp_row_id']}`" + (f" / IO `{row['io_id']}`" if pd.notna(row["io_id"]) else ""),
+                        unsafe_allow_html=True,
+                    )
+                    cc1, cc2, cc3 = st.columns(3)
+                    cc1.markdown(f"**Expected:** {row['expected']}")
+                    cc2.markdown(f"**Actual:** {row['actual']}")
+                    cc3.markdown(f"**Evidence:** {row['evidence']}")
+                    st.markdown(f"**Suggested fix:** {row['fix']}")
+
+        st.divider()
+
+        # ---- 2. Data gaps, collapsed by rule ----
+        st.subheader(f"🟡 Data gaps — {len(gap_groups)} rule(s) can't be checked yet")
+        st.caption("What extra data would unlock each of these checks, grouped once per rule rather than once per line.")
+        if not unmatched_lines.empty:
+            st.warning(
+                f"{len(unmatched_lines)} purchased line(s) have no matched DSP record at all "
+                f"({', '.join(unmatched_lines['mp_row_id'])}) — all 48 rules are blocked for those "
+                "lines for that reason alone. See \"Unmatched MP lines\" above and the match table "
+                "below, not the rule-by-rule gaps here."
+            )
+        if gap_groups.empty:
+            st.success("No data gaps on matched lines — every rule had enough information to evaluate.")
+        else:
+            gap_groups["applies_to"] = gap_groups["lines_affected"].apply(
+                lambda n: f"all {lines_matched} matched lines" if n == lines_matched else f"{n} of {lines_matched} matched lines"
+            )
+            st.dataframe(
+                gap_groups[["rule_id", "level", "description", "unlocked_by", "applies_to"]]
+                .sort_values("rule_id").rename(columns={"unlocked_by": "would be unlocked by"}),
+                use_container_width=True, hide_index=True,
+            )
+
+        st.divider()
+
+        # ---- 3. Passes, collapsed to a count + expandable list ----
+        st.subheader(f"🟢 Passes — {len(passes)} rule checks cleared")
+        with st.expander(f"Show all {len(passes)} passing checks"):
+            st.dataframe(
+                passes[["rule_id", "level", "description", "expected", "actual", "evidence", "mp_row_id", "io_id"]]
+                .sort_values("rule_id"),
+                use_container_width=True, hide_index=True,
+            )
+
+        st.divider()
+
+        # ---- Match table, for verifying the matches behind the findings above ----
+        st.subheader("Media plan ↔ DSP insertion order matches")
+        st.caption(
+            "Every media plan line that was actually purchased ($0-budget options are "
+            "excluded), with the DSP insertion order it was matched to, a confidence "
+            "score, and the exact method used — verify before trusting any finding above."
+        )
 
         def _confidence_color(row):
             if pd.isna(row["confidence"]):
@@ -243,25 +330,6 @@ if has_real_data():
 
         st.dataframe(
             matches.style.apply(_confidence_color, axis=1),
-            use_container_width=True,
-        )
-
-        st.subheader("QA checklist findings (48 rules, real checklist)")
-        status_counts = findings["status"].value_counts().reindex(
-            ["pass", "fail", "cant_check"], fill_value=0
-        )
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Pass", int(status_counts["pass"]))
-        c2.metric("Fail", int(status_counts["fail"]), delta_color="inverse")
-        c3.metric("Can't check", int(status_counts["cant_check"]))
-
-        status_filter = st.multiselect(
-            "Filter by status", ["pass", "fail", "cant_check"], default=["fail"]
-        )
-        shown = findings[findings["status"].isin(status_filter)] if status_filter else findings
-        st.dataframe(
-            shown[["rule_id", "level", "description", "status", "expected", "actual",
-                   "evidence", "source", "mp_row_id", "io_id", "match_confidence"]],
             use_container_width=True,
         )
 
