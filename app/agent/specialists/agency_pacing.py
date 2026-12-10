@@ -34,10 +34,11 @@ class PacingDataSource:
 
 
 class ExcelPacingSource(PacingDataSource):
-    """Excel/CSV upload: Setup + Spend (+ optional pre-calculated Tracker
-    sheet, used only for validation) can be two sheets in one workbook or
-    two separate files. Each sheet's role is auto-detected from its header
-    row — never from sheet name or file order — so "two sheets, either
+    """Excel/CSV upload: Setup + Performance (+ optional pre-calculated
+    Tracker sheet used for validation, + optional Incidents/Labels sheet
+    used for evaluation) can be any number of sheets in one workbook or
+    spread across two files. Each sheet's role is auto-detected from its
+    header row — never from sheet name or file order — so "N sheets, any
     order, either file" all work the same way."""
 
     def __init__(self, primary_bytes: bytes, primary_filename: str,
@@ -49,7 +50,7 @@ class ExcelPacingSource(PacingDataSource):
         classified = _classify_all_sheets(self.primary_bytes, self.primary_filename)
         if self.secondary_bytes is not None:
             other = _classify_all_sheets(self.secondary_bytes, self.secondary_filename)
-            for role in ("setup", "spend", "tracker"):
+            for role in ("setup", "spend", "tracker", "incidents"):
                 classified[role] = classified[role] or other[role]
         return classified
 
@@ -61,6 +62,8 @@ def _classify_sheet_role(columns: list) -> str | None:
         "pacing", "forecast", "till date", "days passed", "budget difference"))
     if tracker_markers >= 2:
         return "tracker"
+    if has("anomaly") or (has("label") and (has("type") or has("date"))) or has("incident"):
+        return "incidents"
     if has("budget") and (has("start") or has("end")):
         return "setup"
     if has("cost") and (has("day") or has("date")):
@@ -70,7 +73,7 @@ def _classify_sheet_role(columns: list) -> str | None:
 
 def _classify_all_sheets(file_bytes: bytes, filename: str) -> dict:
     sheet_names = list(generic_ingestion.load_all_sheets_raw(file_bytes, filename).keys())
-    classified = {"setup": None, "spend": None, "tracker": None}
+    classified = {"setup": None, "spend": None, "tracker": None, "incidents": None}
     for name in sheet_names:
         ing = generic_ingestion.load_uploaded_bytes(file_bytes, filename, sheet_name=name)
         role = _classify_sheet_role(ing["columns"])
@@ -111,6 +114,19 @@ def map_spend(ing: dict) -> tuple[list[dict], pd.DataFrame | None]:
     return mapping, column_mapping.apply_mapping(ing["dataframe"], mapping)
 
 
+def map_incidents(ing: dict) -> tuple[list[dict], pd.DataFrame | None]:
+    """Column-map a detected Incidents/Labels sheet (used only to evaluate
+    the deterministic anomaly detectors against a known-answer replay —
+    never fed into the detectors themselves)."""
+    if ing is None:
+        return [], None
+    mapping = column_mapping.map_columns(ing["dataframe"], "pacing_incidents")
+    missing_required = [m["canonical_field"] for m in mapping if m["required"] and not m["matched_column"]]
+    if missing_required:
+        return mapping, None
+    return mapping, column_mapping.apply_mapping(ing["dataframe"], mapping)
+
+
 def _clean_key(v) -> str:
     return str(v).strip().lower() if v is not None and pd.notna(v) else ""
 
@@ -138,12 +154,26 @@ def _missing_required_field(s: dict) -> tuple[str, str] | None:
     return None
 
 
+def _opt(v):
+    """Optional-field cleanup: '' / NaN / None -> None, everything else
+    passed through as-is (never a silent 0 or empty string standing in for
+    "not provided")."""
+    if v is None:
+        return None
+    if isinstance(v, float) and pd.isna(v):
+        return None
+    if isinstance(v, str) and not v.strip():
+        return None
+    return v
+
+
 def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
     """Parse the mapped Setup DataFrame's raw cells into clean rows:
-    {account, platform, market, brand, start_date, end_date, total_budget}
-    (dates/currency parsed via normalization.py; missing/unparseable ->
-    None, never silently defaulted). Platform/market/brand are optional and
-    default to None when the column wasn't mapped at all. If start/end
+    {account, io_id, platform, market, brand, start_date, end_date,
+    total_budget, target_cpa, target_ctr} (dates/currency parsed via
+    normalization.py; missing/unparseable -> None, never silently
+    defaulted). Everything but account/start/end/budget is optional and
+    defaults to None when the column wasn't mapped at all. If start/end
     didn't parse from their own columns but a single date_range column
     exists ("01/12/2026 - 31/12/2026", "1-31 Dec 2026"), split it and fill
     in whichever side is still missing. The original raw cell value is
@@ -168,13 +198,25 @@ def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
                 end_raw = r.get("date_range")
         budget = normalization.parse_currency(r.get("total_budget"))["amount"]
         rows.append({
-            "account": r.get("account"), "platform": r.get("platform") or None,
-            "market": r.get("market") or None, "brand": r.get("brand") or None,
+            "account": r.get("account"), "io_id": _opt(r.get("io_id")),
+            "platform": _opt(r.get("platform")), "market": _opt(r.get("market")), "brand": _opt(r.get("brand")),
             "start_date": start, "end_date": end, "total_budget": budget,
+            "target_cpa": normalization.parse_currency(r.get("target_cpa"))["amount"],
+            "target_ctr": normalization.parse_percentage(r.get("target_ctr")),
             "start_date_raw": start_raw, "end_date_raw": end_raw, "total_budget_raw": r.get("total_budget"),
             "source": "Uploaded", "manual_spend_till_date": None, "manual_daily_spend": None,
         })
     return rows
+
+
+def _join_key(row: dict) -> tuple[str, str]:
+    """('id', io_id) when the row carries a stable ID, else ('name',
+    account+platform) — used consistently across Setup/Performance/Labels
+    so the three sheets join the same way regardless of source."""
+    io_id = _clean_key(row.get("io_id"))
+    if io_id:
+        return ("id", io_id)
+    return ("name", f"{_clean_key(row.get('account'))}|{_clean_key(row.get('platform'))}")
 
 
 def validate_manual_rows(manual_rows: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -233,24 +275,27 @@ def merge_manual_rows(uploaded_rows: list[dict], manual_rows: list[dict]) -> lis
     manual wins on a duplicate (account, platform) key, so correcting a
     row's budget/dates by hand overrides the uploaded version rather than
     appending a second one."""
-    by_key = {(_clean_key(r["account"]), _clean_key(r.get("platform"))): r for r in uploaded_rows}
+    by_key = {_join_key(r): r for r in uploaded_rows}
     for m in manual_rows:
-        by_key[(_clean_key(m["account"]), _clean_key(m.get("platform")))] = m
+        by_key[_join_key(m)] = m
     return list(by_key.values())
 
 
 def normalize_spend(spend_df: pd.DataFrame | None) -> pd.DataFrame:
-    """Parse the mapped Spend DataFrame's raw cells into clean rows with a
-    real date and float cost column, dropping rows with an unparseable day
-    (never silently zeroed into the totals). A missing Spend sheet entirely
-    (optional per the ask) returns an empty frame with the right columns,
-    never an error."""
-    cols = ["market", "day", "account", "cost", "platform"]
+    """Parse the mapped Spend/Performance DataFrame's raw cells into clean
+    rows with a real date and float cost/impressions/clicks/conversions
+    columns, dropping rows with an unparseable day (never silently zeroed
+    into the totals). A missing Spend sheet entirely (optional per the
+    ask) returns an empty frame with the right columns, never an error."""
+    cols = ["market", "day", "account", "io_id", "cost", "platform", "impressions", "clicks", "conversions"]
     if spend_df is None or spend_df.empty:
         return pd.DataFrame(columns=cols)
     out = spend_df.copy()
     out["day"] = out["day"].apply(lambda v: normalization.parse_date_ambiguous(v)["date"])
     out["cost"] = out["cost"].apply(lambda v: normalization.parse_currency(v)["amount"])
+    for c in ("impressions", "clicks", "conversions"):
+        if c in out.columns:
+            out[c] = out[c].apply(lambda v: normalization.parse_currency(v)["amount"])
     out = out[out["day"].notna()]
     for c in cols:
         if c not in out.columns:
@@ -260,13 +305,18 @@ def normalize_spend(spend_df: pd.DataFrame | None) -> pd.DataFrame:
 
 # ---- Core calculation ----------------------------------------------------
 
-def _spend_for(spend_df: pd.DataFrame, account: str, platform: str | None) -> pd.DataFrame:
-    """Match Spend rows to a Setup row on account, and on platform too only
-    when both sides actually carry usable platform data — Platform is
-    optional, so a Setup row (or an entire Spend sheet) without it matches
-    on campaign/account name alone rather than matching nothing at all."""
+def _spend_for(spend_df: pd.DataFrame, account: str, platform: str | None, io_id: str | None = None) -> pd.DataFrame:
+    """Match Performance rows to a Setup row. Prefers the stable ID when
+    both sides carry one and the Performance sheet actually has ID data;
+    otherwise falls back to account name, and on platform too only when
+    both sides actually carry usable platform data — Platform is optional,
+    so a Setup row (or an entire Performance sheet) without it matches on
+    campaign/account name alone rather than matching nothing at all."""
     if spend_df.empty:
         return spend_df
+    spend_has_id = "io_id" in spend_df.columns and spend_df["io_id"].notna().any()
+    if io_id and spend_has_id:
+        return spend_df[spend_df["io_id"].apply(_clean_key) == _clean_key(io_id)]
     mask = spend_df["account"].apply(_clean_key) == _clean_key(account)
     spend_has_platform = "platform" in spend_df.columns and spend_df["platform"].notna().any()
     if platform and spend_has_platform:
@@ -285,7 +335,8 @@ def _flight_status(as_of: date, start_date: date, end_date: date) -> str:
 def compute_pacing_row(account: str, platform, market, brand, start_date: date, end_date: date,
                         total_budget: float, account_spend: pd.DataFrame, as_of: date,
                         manual_spend_till_date: float | None = None,
-                        manual_daily_spend: float | None = None, source: str = "Uploaded") -> dict:
+                        manual_daily_spend: float | None = None, source: str = "Uploaded",
+                        io_id: str | None = None) -> dict:
     """Required fields (account/start/end/budget) are guaranteed present by
     the caller (compute_pacing_table skips rows missing them before this is
     called). Always computable from just those: Total Days, Days Passed,
@@ -297,7 +348,8 @@ def compute_pacing_row(account: str, platform, market, brand, start_date: date, 
     as "-" by the dashboard, not 0 and not an error)."""
     row = {
         "date": as_of, "market": market, "platform": platform, "account": account, "brand": brand,
-        "start_date": start_date, "end_date": end_date, "total_budget": total_budget, "source": source,
+        "io_id": io_id, "start_date": start_date, "end_date": end_date, "total_budget": total_budget,
+        "source": source,
     }
 
     total_days = (end_date - start_date).days + 1
@@ -323,6 +375,8 @@ def compute_pacing_row(account: str, platform, market, brand, start_date: date, 
                        "budget_difference", "projected_spend", "projected_over_under"):
             row[field] = None
         row["status"] = flight_status
+        row["underdelivery_risk"] = False
+        row["overspend_risk"] = False
         return row
 
     if manual_spend_till_date is not None:
@@ -368,6 +422,12 @@ def compute_pacing_row(account: str, platform, market, brand, start_date: date, 
         row["status"] = "Underpacing"
     else:
         row["status"] = "On Track"
+
+    # Phase 2 #5: underdelivery/overspend risk — either a pacing-bucket
+    # status, or (independently) a projected end-of-flight spend that's
+    # already trending >5% off budget, whichever triggers first.
+    row["underdelivery_risk"] = row["status"] == "Underpacing" or projected_spend < 0.95 * total_budget
+    row["overspend_risk"] = row["status"] == "Overpacing" or projected_spend > 1.05 * total_budget
     return row
 
 
@@ -387,6 +447,7 @@ def compute_pacing_table(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame |
     clean_spend = normalize_spend(spend_df)
 
     rows, skipped, flags = [], [], []
+    join_kinds = set()
     for s in setup_rows:
         missing = _missing_required_field(s)
         if missing:
@@ -400,19 +461,26 @@ def compute_pacing_table(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame |
                              "market": s.get("market"), "source": s.get("source", "Uploaded"),
                              "raw_value": raw_value if raw_present else None, "status": status})
             continue
-        account_spend = _spend_for(clean_spend, s["account"], s.get("platform"))
+        join_kinds.add(_join_key(s)[0])
+        account_spend = _spend_for(clean_spend, s["account"], s.get("platform"), s.get("io_id"))
         row = compute_pacing_row(
             s["account"], s.get("platform"), s.get("market"), s.get("brand"), s["start_date"], s["end_date"],
             s["total_budget"], account_spend, as_of,
             manual_spend_till_date=s.get("manual_spend_till_date"), manual_daily_spend=s.get("manual_daily_spend"),
-            source=s.get("source", "Uploaded"),
+            source=s.get("source", "Uploaded"), io_id=s.get("io_id"),
         )
+        row["target_cpa"] = s.get("target_cpa")
+        row["target_ctr"] = s.get("target_ctr")
         rows.append(row)
         if not row["spend_available"]:
             flags.append({"account": s["account"], "platform": s.get("platform"), "flag": "no_spend_data",
                           "detail": "No spend data available for this account+platform."})
 
-    return {"rows": rows, "skipped": skipped, "flags": flags, "as_of": as_of}
+    # "Joined on: ID / name" banner — ID if any row actually joined that
+    # way, name otherwise (mixed files are common: some rows carry an ID,
+    # some don't).
+    joined_on = "ID" if "id" in join_kinds else ("name" if join_kinds else None)
+    return {"rows": rows, "skipped": skipped, "flags": flags, "as_of": as_of, "joined_on": joined_on}
 
 
 def detect_unplanned_spend(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame | None,
@@ -425,6 +493,7 @@ def detect_unplanned_spend(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame
     as planned for any platform's spend."""
     setup_rows = merge_manual_rows(normalize_setup(setup_df), manual_rows or [])
     planned_accounts = {_clean_key(s["account"]) for s in setup_rows}
+    planned_ids = {_clean_key(s["io_id"]) for s in setup_rows if s.get("io_id")}
     clean_spend = normalize_spend(spend_df)
     if clean_spend.empty:
         return []
@@ -433,7 +502,7 @@ def detect_unplanned_spend(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame
     seen = set()
     for _, r in clean_spend.iterrows():
         akey = _clean_key(r["account"])
-        if akey in planned_accounts or akey in seen:
+        if akey in planned_accounts or akey in seen or _clean_key(r.get("io_id")) in planned_ids:
             continue
         seen.add(akey)
         account_rows = clean_spend[clean_spend["account"].apply(_clean_key) == akey]

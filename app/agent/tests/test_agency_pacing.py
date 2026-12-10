@@ -469,3 +469,73 @@ def test_skipped_row_shows_the_raw_value_that_failed_to_parse():
     assert "could not parse" in skipped["status"].lower()
     assert "not-a-date" in skipped["status"]
     assert skipped["raw_value"] == "not-a-date"
+
+
+# ---- Phase 1 (N11 benchmark): stable IDs, target CPA/CTR, incidents sheet
+
+def test_id_join_matches_performance_rows_even_if_account_name_differs():
+    """When both Setup and Performance carry a stable io_id, join on that —
+    not account name — so a renamed/retagged campaign still matches."""
+    setup = _setup_df([
+        {"account": "Acme Co.", "io_id": "IO-1", "platform": "DV360",
+         "start_date": date(2026, 1, 1), "end_date": date(2026, 1, 10), "total_budget": 1000.0},
+    ])
+    spend = _spend_df([
+        {"market": "SE", "day": date(2026, 1, d), "account": "Acme (renamed)", "io_id": "IO-1",
+         "cost": 100.0, "platform": "DV360"}
+        for d in range(1, 7)
+    ])
+    result = agency_pacing.compute_pacing_table(setup, spend, as_of=AS_OF)
+    assert result["joined_on"] == "ID"
+    row = result["rows"][0]
+    assert row["spend_available"] is True
+    assert row["spend_till_date"] == 600.0
+
+
+def test_name_join_used_when_no_id_present():
+    result = agency_pacing.compute_pacing_table(_setup_df(SETUP_ROWS), _spend_df(SPEND_ROWS), as_of=AS_OF)
+    assert result["joined_on"] == "name"
+
+
+def test_target_cpa_and_ctr_pass_through_to_the_row():
+    setup = _setup_df([
+        {"account": "Acme", "platform": "DV360", "target_cpa": 25.0, "target_ctr": "2%",
+         "start_date": date(2026, 1, 1), "end_date": date(2026, 1, 10), "total_budget": 1000.0},
+    ])
+    result = agency_pacing.compute_pacing_table(setup, None, as_of=AS_OF)
+    row = result["rows"][0]
+    assert row["target_cpa"] == 25.0
+    assert row["target_ctr"] == pytest.approx(0.02)
+
+
+def test_underdelivery_and_overspend_risk_flags():
+    setup = _setup_df([
+        {"account": "SlowBurn", "platform": "DV360", "start_date": date(2026, 1, 1),
+         "end_date": date(2026, 1, 10), "total_budget": 1000.0},
+    ])
+    # Day 6 of 10: forecasted 600, actual only 120 -> projected end spend well under 95% of budget.
+    spend = _spend_df([
+        {"market": "SE", "day": date(2026, 1, d), "account": "SlowBurn", "cost": 20.0, "platform": "DV360"}
+        for d in range(1, 7)
+    ])
+    result = agency_pacing.compute_pacing_table(setup, spend, as_of=AS_OF)
+    row = result["rows"][0]
+    assert row["status"] == "Underpacing"
+    assert row["underdelivery_risk"] is True
+    assert row["overspend_risk"] is False
+
+
+def test_incidents_sheet_is_auto_detected_and_mapped():
+    incidents_sheet = pd.DataFrame([
+        {"Campaign": "Acme", "Date": "2026-01-05", "Anomaly Type": "spend_spike"},
+    ])
+    wb_bytes = _workbook_bytes({"Labels": incidents_sheet})
+    source = agency_pacing.ExcelPacingSource(wb_bytes, "labels.xlsx")
+    classified = source.load()
+    assert classified["incidents"] is not None
+    assert classified["incidents"]["sheet_used"] == "Labels"
+
+    mapping, canonical_df = agency_pacing.map_incidents(classified["incidents"])
+    assert canonical_df is not None
+    assert canonical_df.iloc[0]["account"] == "Acme"
+    assert canonical_df.iloc[0]["anomaly_type"] == "spend_spike"

@@ -75,9 +75,15 @@ CANONICAL_SCHEMAS = {
             "end date", "flight end", "end", "to", "until", "campaign end", "finish", "finish date"]},
         "total_budget": {"required": True, "aliases": [
             "total budget", "budget", "flight budget", "booked budget"]},
+        # Stable ID, preferred over name-matching when both Setup and
+        # Performance sheets carry it (see agency_pacing._join_key).
+        "io_id": {"required": False, "aliases": [
+            "io id", "insertion order id", "campaign id", "id", "line item id", "order id"]},
         "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
         "market": {"required": False, "aliases": ["market", "country", "region"]},
         "brand": {"required": False, "aliases": ["brand"]},
+        "target_cpa": {"required": False, "aliases": ["target cpa", "cpa target", "target cost per acquisition"]},
+        "target_ctr": {"required": False, "aliases": ["target ctr", "ctr target", "target click through rate"]},
         # A single column holding both flight dates as a range ("01/12/2026
         # - 31/12/2026", "1-31 Dec 2026") instead of two separate columns —
         # optional because most files have start_date/end_date already;
@@ -91,7 +97,22 @@ CANONICAL_SCHEMAS = {
         "account": {"required": True, "aliases": [
             "campaign", "campaign name", "account name", "account", "advertiser"]},
         "cost": {"required": True, "aliases": ["cost", "spend", "amount spent", "daily spend"]},
+        "io_id": {"required": False, "aliases": [
+            "io id", "insertion order id", "campaign id", "id", "line item id", "order id"]},
         "market": {"required": False, "aliases": ["market", "country", "region"]},
+        "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
+        "impressions": {"required": False, "aliases": ["impressions", "imps"]},
+        "clicks": {"required": False, "aliases": ["clicks"]},
+        "conversions": {"required": False, "aliases": ["conversions", "conv", "conversion"]},
+    },
+    # Optional incidents/labels sheet for evaluating the deterministic
+    # anomaly detectors against a labelled replay (specialists/monitoring.py).
+    "pacing_incidents": {
+        "account": {"required": True, "aliases": [
+            "campaign", "campaign name", "account name", "account", "io id", "campaign id", "id"]},
+        "date": {"required": True, "aliases": ["date", "day", "incident date"]},
+        "anomaly_type": {"required": True, "aliases": [
+            "anomaly type", "anomaly", "type", "label", "incident type"]},
         "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
     },
 }
