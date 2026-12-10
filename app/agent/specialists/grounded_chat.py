@@ -20,7 +20,8 @@ GROUNDING_SYSTEM_RULES = (
     "knowledge about advertising, this client, or any campaign. "
     "Every claim you make must cite the specific id it came from in "
     "parentheses, e.g. (qa::27::MP-row12), (mon::spend_spike::1032592603), "
-    "(queue_id: mon::unusual_cpa::1032592606), or (audit_id: <uuid>). "
+    "(queue_id: mon::unusual_cpa::1032592606), (pacing::Acme::DV360), "
+    "(monagent::spend_spike::Acme::DV360::2026-01-08), or (audit_id: <uuid>). "
     "If the CONTEXT does not contain enough information to answer the "
     "question, reply with exactly: 'Not enough evidence in the loaded "
     "findings/queue/audit log to answer that.' Do not speculate beyond the "
@@ -96,8 +97,46 @@ def _audit_context() -> str:
     return "\n".join(lines)
 
 
+def _pacing_monitoring_context() -> str:
+    """N11 benchmark: the autonomous pacing agent's rows and the
+    deterministic monitoring agent's incidents, most recently saved for
+    the active run_id — lets Copilot answer "which campaigns are
+    overpacing?", "any tracking issues?", "why was X flagged?" grounded
+    in the same real numbers the Pacing & Monitoring tab shows."""
+    from specialists import pacing_monitoring_store
+
+    run_id = "pacing-agent"
+    pacing = pacing_monitoring_store.load_output(run_id, "pacing")
+    incidents = pacing_monitoring_store.load_output(run_id, "incidents")
+    if not pacing and not incidents:
+        return "PACING & MONITORING: none loaded (run the Pacing & Monitoring tab's 'Run pacing & monitoring' first)."
+
+    lines = []
+    if pacing:
+        lines.append("PACING ROWS (id = pacing::<account>::<platform>):")
+        for r in pacing.get("rows", []):
+            fid = f"pacing::{r['account']}::{r.get('platform')}"
+            lines.append(
+                f"- ({fid}) status={r['status']} pacing={r.get('pacing')} "
+                f"spend_till_date={r.get('spend_till_date')} forecasted_spend={r.get('forecasted_spend')} "
+                f"underdelivery_risk={r.get('underdelivery_risk')} overspend_risk={r.get('overspend_risk')}"
+            )
+    if incidents:
+        lines.append("MONITORING INCIDENTS (id = monagent::<type>::<account>::<platform>::<first_date>):")
+        for i in incidents:
+            fid = f"monagent::{i['anomaly_type']}::{i['account']}::{i.get('platform')}::{i['first_date']}"
+            lines.append(
+                f"- ({fid}) type={i['anomaly_type']} severity={i['severity']} "
+                f"dates={i['first_date']}..{i['last_date']} peak_value={i.get('peak_value')} "
+                f"baseline={i.get('baseline_median')} money_at_risk={i.get('money_at_risk')}"
+            )
+    return "\n".join(lines)
+
+
 def build_grounding_context() -> str:
-    return "\n\n".join([_qa_context(), _monitoring_context(), _queue_context(), _audit_context()])
+    return "\n\n".join([
+        _qa_context(), _monitoring_context(), _pacing_monitoring_context(), _queue_context(), _audit_context(),
+    ])
 
 
 _UNAVAILABLE_MESSAGE = (

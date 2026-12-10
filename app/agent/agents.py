@@ -329,6 +329,66 @@ def chat_reasoning(question: str) -> str:
     return grounded_chat.grounded_reasoning(question)
 
 
+# ---- N11 benchmark: autonomous pacing + deterministic monitoring agent ----
+# Additive tools, independent of the QA/old-synthetic-monitoring tools above.
+# Operate on whatever the Pacing & Monitoring tab most recently saved for a
+# run_id via specialists/pacing_monitoring_store.py (upload or manual entry)
+# — "ingest once, tools read the DB after", same pattern as
+# qa_check_provided_files/run_full_review.
+
+@tool
+def run_pacing(run_id: str = "pacing-agent") -> dict:
+    """Recompute the autonomous agency-tracker pacing table (deterministic
+    formula, no LLM) for the Setup/Performance/manual data most recently
+    saved from the Pacing & Monitoring tab for this run_id. Requires that
+    tab's "Run pacing & monitoring" to have run at least once for this
+    run_id first."""
+    from specialists import agency_pacing, pacing_monitoring_store
+
+    cached = pacing_monitoring_store.load_input(run_id)
+    if cached is None:
+        return {"status": "no_data",
+                "message": f"No pacing input saved for run_id={run_id!r} — "
+                           "run it from the Pacing & Monitoring tab first."}
+    result = agency_pacing.compute_pacing_table(
+        cached["setup_df"], cached["performance_df"], as_of=cached["as_of"], manual_rows=cached["manual_rows"])
+    pacing_monitoring_store.save_output(run_id, "pacing", result)
+    return result
+
+
+@tool
+def detect_monitoring_anomalies(run_id: str = "pacing-agent") -> list:
+    """Run the deterministic rolling-baseline anomaly detectors (spend
+    spike/drop, tracking failure, CTR/CPA anomalies) against the daily
+    performance data most recently saved for this run_id, grouped into one
+    incident per campaign+anomaly-type with severity and money at risk."""
+    from datetime import date as _date
+
+    from specialists import agency_pacing, monitoring_agent, pacing_monitoring_store
+
+    cached = pacing_monitoring_store.load_input(run_id)
+    if cached is None:
+        return []
+    setup_rows = agency_pacing.merge_manual_rows(
+        agency_pacing.normalize_setup(cached["setup_df"]), cached["manual_rows"] or [])
+    incidents = monitoring_agent.detect_monitoring_anomalies(
+        setup_rows, cached["performance_df"], cached["as_of"] or _date.today())
+    pacing_monitoring_store.save_output(run_id, "incidents", incidents)
+    return incidents
+
+
+@tool
+def recommend_monitoring_actions(run_id: str = "pacing-agent") -> list:
+    """Build evidence-based recommendations (deterministic cause + a
+    concrete numeric action, expected vs actual, evidence, expected
+    impact) for every monitoring incident most recently detected for this
+    run_id. Requires detect_monitoring_anomalies to have run first."""
+    from specialists import monitoring_agent, pacing_monitoring_store
+
+    incidents = pacing_monitoring_store.load_output(run_id, "incidents") or []
+    return monitoring_agent.build_monitoring_recommendations(incidents)
+
+
 @tool
 def evaluate_anomalies_vs_answer_key() -> dict:
     """Score real anomaly_detect findings against the SYNTHETIC planted
@@ -417,4 +477,8 @@ SPECIALIST_TOOLS = [
     chat_reasoning,
     evaluate_anomalies_vs_answer_key,
     evaluate_qa_vs_known_categories,
+    # N11 benchmark: autonomous pacing + deterministic monitoring agent (additive)
+    run_pacing,
+    detect_monitoring_anomalies,
+    recommend_monitoring_actions,
 ]

@@ -15,6 +15,7 @@ import synthetic_data
 from specialists import (
     qa, monitoring, governance, evaluation, upload, provided_data, real_governance,
     evaluation_real, column_mapping, generic_pipeline, agency_pacing,
+    monitoring_agent, pacing_monitoring_store,
 )
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
@@ -781,7 +782,7 @@ with _tab_map[TAB_MONITOR]:
         key="pacing_as_of")
 
     classified = None
-    setup_canonical, spend_canonical, tracker_df = None, None, None
+    setup_canonical, spend_canonical, tracker_df, incidents_df = None, None, None, None
     if pacing_primary_upload is not None:
         source = agency_pacing.ExcelPacingSource(
             pacing_primary_upload.getvalue(), pacing_primary_upload.name,
@@ -817,10 +818,19 @@ with _tab_map[TAB_MONITOR]:
                 st.caption(f"ℹ️ Also found a pre-calculated tracker sheet ('{classified['tracker']['sheet_used']}') "
                            "— see the Evaluation tab for an agent-vs-tracker comparison.")
 
+            if classified["incidents"] is not None:
+                _, incidents_canonical = agency_pacing.map_incidents(classified["incidents"])
+                if incidents_canonical is not None:
+                    incidents_df = incidents_canonical
+                    st.caption(f"ℹ️ Also found an Incidents/Labels sheet "
+                               f"('{classified['incidents']['sheet_used']}') — see the Evaluation tab for "
+                               "precision/recall of the monitoring detectors against it.")
+
     st.markdown(
         f"**Built with:** setup {'✅' if setup_canonical is not None else '❌'} / "
         f"spend {'✅' if spend_canonical is not None else '❌'} / "
-        f"tracker {'✅' if tracker_df is not None else '❌'}"
+        f"tracker {'✅' if tracker_df is not None else '❌'} / "
+        f"labels {'✅' if incidents_df is not None else '❌'}"
     )
 
     def _empty_manual_df():
@@ -868,7 +878,7 @@ with _tab_map[TAB_MONITOR]:
                 st.error(f"Manual row {e['row_index'] + 1} ({e['account'] or 'no name'}): " + "; ".join(e["errors"]))
 
     can_run = setup_canonical is not None or manual_valid
-    run_clicked = st.button("▶️ Run pacing", type="primary", disabled=not can_run)
+    run_clicked = st.button("▶️ Run pacing & monitoring", type="primary", disabled=not can_run)
     if not can_run:
         st.info("Upload a Setup sheet or add at least one valid manual campaign above to run the pacing agent.")
 
@@ -885,10 +895,24 @@ with _tab_map[TAB_MONITOR]:
             result["tracker_validation"] = (
                 agency_pacing.validate_against_tracker(tracker_df, result["rows"])
                 if tracker_df is not None else None)
+
+            setup_rows_for_monitoring = agency_pacing.merge_manual_rows(
+                agency_pacing.normalize_setup(setup_canonical), manual_valid or [])
+            incidents = (monitoring_agent.detect_monitoring_anomalies(
+                            setup_rows_for_monitoring, spend_canonical, pacing_as_of)
+                         if spend_canonical is not None else [])
+            incidents += monitoring_agent.build_underdelivery_incidents(result["rows"])
+            severity_rank = {"High": 0, "Medium": 1, "Low": 2}
+            incidents.sort(key=lambda i: (severity_rank.get(i["severity"], 3), -i["money_at_risk"]))
+            result["incidents"] = incidents
+            result["monitoring_recommendations"] = monitoring_agent.build_monitoring_recommendations(incidents)
+            result["labels_evaluation"] = (
+                monitoring_agent.evaluate_against_labels(incidents, incidents_df)
+                if incidents_df is not None else {"status": "no_labels", "by_type": {}, "missed": [], "false_positives": []})
             return result
 
-        with st.spinner("Computing pacing, recommendations, and anomaly detection..."):
-            outcome = _run_safely(_run_agent, friendly="Could not run the pacing agent.")
+        with st.spinner("Computing pacing, monitoring anomalies, and recommendations..."):
+            outcome = _run_safely(_run_agent, friendly="Could not run the pacing & monitoring agent.")
         if outcome is not None:
             if manual_valid:
                 _run_safely(
@@ -896,7 +920,15 @@ with _tab_map[TAB_MONITOR]:
                     friendly="Could not write the manual-entry audit log (pacing run itself succeeded).",
                 )
             st.session_state["pacing_agent_result"] = outcome
-            st.session_state["last_execution_path"] = "local tools (direct, deterministic pacing agent)"
+            st.session_state["last_execution_path"] = "local tools (direct, deterministic pacing + monitoring agent)"
+            _run_safely(
+                pacing_monitoring_store.save_input, "pacing-agent", setup_canonical, spend_canonical,
+                pacing_as_of, manual_valid, friendly="Could not save this run for Copilot/orchestrator tools.",
+            )
+            _run_safely(pacing_monitoring_store.save_output, "pacing-agent", "pacing", outcome,
+                        friendly="Could not save pacing output for Copilot/orchestrator tools.")
+            _run_safely(pacing_monitoring_store.save_output, "pacing-agent", "incidents", outcome["incidents"],
+                        friendly="Could not save monitoring output for Copilot/orchestrator tools.")
 
     if "pacing_agent_result" in st.session_state:
         result = st.session_state["pacing_agent_result"]
@@ -904,6 +936,8 @@ with _tab_map[TAB_MONITOR]:
 
         st.divider()
         st.subheader(f"📊 Pacing — as of {result['as_of']}")
+        if result.get("joined_on"):
+            st.caption(f"Joined on: {result['joined_on']}")
 
         if result["skipped"]:
             st.warning(f"{len(result['skipped'])} row(s) skipped — missing a required field:")

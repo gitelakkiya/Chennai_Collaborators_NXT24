@@ -228,6 +228,31 @@ def init_schema():
             flushed BOOLEAN DEFAULT false
         )
     """)
+    # N11 benchmark: lets the run_pacing/detect_monitoring_anomalies/
+    # recommend_monitoring_actions orchestrator tools (specialists/
+    # pacing_monitoring_store.py) re-read the Pacing & Monitoring tab's
+    # most recently uploaded/entered input and computed output for a given
+    # run_id, the same "ingest once, tools read the DB after" pattern
+    # qa_check_provided_files/run_full_review already use.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pacing_monitoring_input (
+            run_id VARCHAR PRIMARY KEY,
+            setup_json VARCHAR,
+            performance_json VARCHAR,
+            as_of VARCHAR,
+            manual_rows_json VARCHAR,
+            saved_at TIMESTAMP DEFAULT current_timestamp
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pacing_monitoring_output (
+            run_id VARCHAR,
+            kind VARCHAR,
+            result_json VARCHAR,
+            saved_at TIMESTAMP DEFAULT current_timestamp,
+            PRIMARY KEY (run_id, kind)
+        )
+    """)
     conn.close()
 
 
@@ -236,7 +261,8 @@ def reset_schema():
     for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue",
               "qa_checklist", "pacing_rules", "provided_mp_dsp_match", "provided_qa_findings",
               "pacing_results", "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings",
-              "runs", "mapping_profiles", "pending_dynamo_writes"]:
+              "runs", "mapping_profiles", "pending_dynamo_writes",
+              "pacing_monitoring_input", "pacing_monitoring_output"]:
         conn.execute(f"DROP TABLE IF EXISTS {t}")
     conn.execute("DROP SEQUENCE IF EXISTS findings_seq")
     conn.execute("DROP SEQUENCE IF EXISTS queue_seq")
