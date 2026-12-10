@@ -1,0 +1,443 @@
+"""Autonomous agency pacing tracker — independent of the QA pipeline's own
+media-plan/DSP matching. Reproduces the agency tracker's own pacing formula
+deterministically (no LLM anywhere in these calculations): one Setup row
+per account+platform (flight dates, budget, market) joined against daily
+Spend rows (one per account+platform+day) on Account name AND Platform.
+
+Data-source interface: anything that hands compute_pacing_table() a
+(setup_df, spend_df) pair of canonical DataFrames can drive this — today
+that's ExcelPacingSource (an Excel/CSV upload, one workbook or two files),
+tomorrow it could be an API connector. The calculation functions below
+never touch a file or a byte; they only see the three canonical
+DataFrames load_pacing_source() returns.
+"""
+import os
+from datetime import date, timedelta
+
+import pandas as pd
+
+from specialists import column_mapping, generic_ingestion, normalization
+
+PACING_SOURCE = "Agency tracker pacing formula (deterministic, independent of the QA media-plan match)"
+
+# ---- Data-source interface ---------------------------------------------
+
+class PacingDataSource:
+    """Interface: load() -> {"setup": ingest_dict|None, "spend": ingest_dict|None,
+    "tracker": ingest_dict|None}, where each ingest_dict is generic_ingestion's
+    {"dataframe", "columns", "sheet_used", "sheets_available", ...} shape.
+    An API-backed connector implements the same load() contract and can
+    replace ExcelPacingSource without changing any calculation code."""
+
+    def load(self) -> dict:
+        raise NotImplementedError
+
+
+class ExcelPacingSource(PacingDataSource):
+    """Excel/CSV upload: Setup + Spend (+ optional pre-calculated Tracker
+    sheet, used only for validation) can be two sheets in one workbook or
+    two separate files. Each sheet's role is auto-detected from its header
+    row — never from sheet name or file order — so "two sheets, either
+    order, either file" all work the same way."""
+
+    def __init__(self, primary_bytes: bytes, primary_filename: str,
+                 secondary_bytes: bytes | None = None, secondary_filename: str | None = None):
+        self.primary_bytes, self.primary_filename = primary_bytes, primary_filename
+        self.secondary_bytes, self.secondary_filename = secondary_bytes, secondary_filename
+
+    def load(self) -> dict:
+        classified = _classify_all_sheets(self.primary_bytes, self.primary_filename)
+        if self.secondary_bytes is not None:
+            other = _classify_all_sheets(self.secondary_bytes, self.secondary_filename)
+            for role in ("setup", "spend", "tracker"):
+                classified[role] = classified[role] or other[role]
+        return classified
+
+
+def _classify_sheet_role(columns: list) -> str | None:
+    norm = [column_mapping._normalize(c) for c in columns]
+    has = lambda kw: any(kw in c for c in norm)
+    tracker_markers = sum(has(m) for m in (
+        "pacing", "forecast", "till date", "days passed", "budget difference"))
+    if tracker_markers >= 2:
+        return "tracker"
+    if has("budget") and (has("start") or has("end")):
+        return "setup"
+    if has("cost") and (has("day") or has("date")):
+        return "spend"
+    return None
+
+
+def _classify_all_sheets(file_bytes: bytes, filename: str) -> dict:
+    sheet_names = list(generic_ingestion.load_all_sheets_raw(file_bytes, filename).keys())
+    classified = {"setup": None, "spend": None, "tracker": None}
+    for name in sheet_names:
+        ing = generic_ingestion.load_uploaded_bytes(file_bytes, filename, sheet_name=name)
+        role = _classify_sheet_role(ing["columns"])
+        if role and classified[role] is None:
+            classified[role] = ing
+    return classified
+
+
+def map_setup(ing: dict) -> tuple[list[dict], pd.DataFrame | None]:
+    """Column-map a detected Setup sheet. Returns (mapping, canonical_df);
+    canonical_df is None if required fields are still unmapped (caller must
+    show the mapping editor for confirmation)."""
+    if ing is None:
+        return [], None
+    mapping = column_mapping.map_columns(ing["dataframe"], "pacing_setup")
+    missing_required = [m["canonical_field"] for m in mapping if m["required"] and not m["matched_column"]]
+    if missing_required:
+        return mapping, None
+    return mapping, column_mapping.apply_mapping(ing["dataframe"], mapping)
+
+
+def map_spend(ing: dict) -> tuple[list[dict], pd.DataFrame | None]:
+    if ing is None:
+        return [], None
+    mapping = column_mapping.map_columns(ing["dataframe"], "pacing_spend")
+    missing_required = [m["canonical_field"] for m in mapping if m["required"] and not m["matched_column"]]
+    if missing_required:
+        return mapping, None
+    return mapping, column_mapping.apply_mapping(ing["dataframe"], mapping)
+
+
+def _clean_key(v) -> str:
+    return str(v).strip().lower() if v is not None and pd.notna(v) else ""
+
+
+def normalize_setup(setup_df: pd.DataFrame) -> list[dict]:
+    """Parse the mapped Setup DataFrame's raw cells into clean rows:
+    {account, platform, market, brand, start_date, end_date, total_budget}
+    (dates/currency parsed via normalization.py; missing/unparseable ->
+    None, never silently defaulted)."""
+    rows = []
+    for _, r in setup_df.iterrows():
+        start = normalization.parse_date_ambiguous(r.get("start_date"))["date"]
+        end = normalization.parse_date_ambiguous(r.get("end_date"))["date"]
+        budget = normalization.parse_currency(r.get("total_budget"))["amount"]
+        rows.append({
+            "account": r.get("account"), "platform": r.get("platform"), "market": r.get("market"),
+            "brand": r.get("brand") if "brand" in setup_df.columns else None,
+            "start_date": start, "end_date": end, "total_budget": budget,
+        })
+    return rows
+
+
+def normalize_spend(spend_df: pd.DataFrame) -> pd.DataFrame:
+    """Parse the mapped Spend DataFrame's raw cells into clean rows with a
+    real date and float cost column, dropping rows with an unparseable day
+    (never silently zeroed into the totals)."""
+    out = spend_df.copy()
+    out["day"] = out["day"].apply(lambda v: normalization.parse_date_ambiguous(v)["date"])
+    out["cost"] = out["cost"].apply(lambda v: normalization.parse_currency(v)["amount"])
+    out = out[out["day"].notna()]
+    return out
+
+
+# ---- Core calculation ----------------------------------------------------
+
+def _spend_for(spend_df: pd.DataFrame, account: str, platform: str) -> pd.DataFrame:
+    return spend_df[
+        (spend_df["account"].apply(_clean_key) == _clean_key(account))
+        & (spend_df["platform"].apply(_clean_key) == _clean_key(platform))
+    ]
+
+
+def _cant_check(row: dict, missing_field: str) -> dict:
+    row["status"] = f"Can't check - missing {missing_field}"
+    for field in ("total_days", "days_passed", "spend_till_date", "forecasted_spend",
+                  "avg_daily_budget_needed", "daily_spend", "pacing", "budget_difference",
+                  "projected_spend", "projected_over_under"):
+        row.setdefault(field, None)
+    return row
+
+
+def compute_pacing_row(account: str, platform: str, market: str, brand, start_date, end_date,
+                        total_budget, account_spend: pd.DataFrame, as_of: date) -> dict:
+    row = {
+        "date": as_of, "market": market, "platform": platform, "account": account, "brand": brand,
+        "start_date": start_date, "end_date": end_date, "total_budget": total_budget,
+    }
+
+    if start_date is None:
+        return _cant_check(row, "start date")
+    if end_date is None:
+        return _cant_check(row, "end date")
+    if total_budget is None:
+        return _cant_check(row, "total budget")
+    if total_budget == 0:
+        return _cant_check(row, "total budget — budget is zero")
+
+    total_days = (end_date - start_date).days + 1
+    row["total_days"] = total_days
+
+    if as_of < start_date:
+        row["days_passed"] = 0
+        row["spend_till_date"] = 0.0
+        row["forecasted_spend"] = 0.0
+        row["avg_daily_budget_needed"] = round(total_budget / total_days, 2) if total_days else None
+        row["daily_spend"] = 0.0
+        row["pacing"] = None
+        row["budget_difference"] = None
+        row["projected_spend"] = None
+        row["projected_over_under"] = None
+        row["status"] = "Not started"
+        return row
+
+    days_passed_raw = (as_of - start_date).days + 1
+    days_passed = max(0, min(days_passed_raw, total_days))
+    row["days_passed"] = days_passed
+
+    window_end = min(end_date, as_of)
+    spend_window = account_spend[(account_spend["day"] >= start_date) & (account_spend["day"] <= window_end)]
+    spend_till_date = float(spend_window["cost"].sum())
+    row["spend_till_date"] = round(spend_till_date, 2)
+
+    forecasted_spend = (total_budget / total_days) * days_passed
+    row["forecasted_spend"] = round(forecasted_spend, 2)
+
+    daily_spend_rows = account_spend[account_spend["day"] == as_of]
+    daily_spend = float(daily_spend_rows["cost"].sum()) if not daily_spend_rows.empty else 0.0
+    row["daily_spend"] = round(daily_spend, 2)
+
+    days_remaining = total_days - days_passed
+    if days_remaining > 0:
+        avg_daily_budget_needed = (total_budget - spend_till_date) / days_remaining
+        row["avg_daily_budget_needed"] = round(avg_daily_budget_needed, 2)
+        row["budget_difference"] = round(avg_daily_budget_needed - daily_spend, 2)
+    else:
+        row["avg_daily_budget_needed"] = None
+        row["budget_difference"] = None
+
+    pacing = (spend_till_date / forecasted_spend) if forecasted_spend else None
+    row["pacing"] = round(pacing, 4) if pacing is not None else None
+
+    daily_avg_to_date = (spend_till_date / days_passed) if days_passed else 0.0
+    projected_spend = spend_till_date + daily_avg_to_date * days_remaining
+    row["projected_spend"] = round(projected_spend, 2)
+    row["projected_over_under"] = round(projected_spend - total_budget, 2)
+
+    if as_of > end_date:
+        row["status"] = "Flight ended"
+    elif pacing is None:
+        row["status"] = "Can't check - missing total budget"
+    elif pacing > 1.05:
+        row["status"] = "Overpacing"
+    elif pacing < 0.95:
+        row["status"] = "Underpacing"
+    else:
+        row["status"] = "On Track"
+    return row
+
+
+def compute_pacing_table(setup_df: pd.DataFrame, spend_df: pd.DataFrame, as_of: date | None = None) -> dict:
+    """Entry point: one row per account+platform in the Setup sheet, matched
+    against Spend rows on (account, platform). Accounts in Setup with no
+    matching Spend rows still get a row (spend=0) with a flag; Spend rows
+    for an account+platform not in Setup are reported separately by
+    detect_unplanned_spend, never silently dropped or merged in."""
+    as_of = as_of or (date.today() - timedelta(days=1))
+    setup_rows = normalize_setup(setup_df)
+    clean_spend = normalize_spend(spend_df)
+
+    rows = []
+    flags = []
+    for s in setup_rows:
+        account_spend = _spend_for(clean_spend, s["account"], s["platform"])
+        row = compute_pacing_row(
+            s["account"], s["platform"], s["market"], s["brand"],
+            s["start_date"], s["end_date"], s["total_budget"], account_spend, as_of,
+        )
+        rows.append(row)
+        if account_spend.empty and s["start_date"] is not None and s["end_date"] is not None:
+            flags.append({"account": s["account"], "platform": s["platform"],
+                          "flag": "no_spend_rows", "detail": "No spend rows found for this account+platform."})
+
+    return {"rows": rows, "flags": flags, "as_of": as_of}
+
+
+def detect_unplanned_spend(setup_df: pd.DataFrame, spend_df: pd.DataFrame) -> list[dict]:
+    """Spend rows whose (account, platform) never appears in Setup at all —
+    a genuine 'we're spending money nobody planned for' finding, kept
+    separate from the main table rather than silently matched to the wrong
+    row or dropped."""
+    setup_rows = normalize_setup(setup_df)
+    planned_keys = {(_clean_key(s["account"]), _clean_key(s["platform"])) for s in setup_rows}
+    clean_spend = normalize_spend(spend_df)
+
+    unplanned = []
+    seen = set()
+    for _, r in clean_spend.iterrows():
+        key = (_clean_key(r["account"]), _clean_key(r["platform"]))
+        if key in planned_keys or key in seen:
+            continue
+        seen.add(key)
+        account_rows = clean_spend[
+            (clean_spend["account"].apply(_clean_key) == key[0])
+            & (clean_spend["platform"].apply(_clean_key) == key[1])
+        ]
+        unplanned.append({
+            "account": r["account"], "platform": r["platform"],
+            "market": r.get("market"), "total_spend": round(float(account_rows["cost"].sum()), 2),
+            "day_count": len(account_rows), "finding": "Unplanned spend",
+        })
+    return unplanned
+
+
+def compute_market_summary(rows: list[dict]) -> list[dict]:
+    """Per-market rollup: budget/spend/forecast totals and a market-level
+    pacing ratio (sum spend / sum forecasted — the same spend-vs-expected
+    ratio the per-row Pacing formula reduces to), plus a status breakdown."""
+    by_market: dict[str, list[dict]] = {}
+    for r in rows:
+        by_market.setdefault(r.get("market") or "(no market)", []).append(r)
+
+    summary = []
+    for market, mrows in by_market.items():
+        total_budget = sum(r["total_budget"] or 0 for r in mrows)
+        spend_till_date = sum(r.get("spend_till_date") or 0 for r in mrows)
+        forecasted_spend = sum(r.get("forecasted_spend") or 0 for r in mrows)
+        projected_spend = sum(r.get("projected_spend") or 0 for r in mrows if r.get("projected_spend") is not None)
+        pacing = (spend_till_date / forecasted_spend) if forecasted_spend else None
+        status_counts: dict[str, int] = {}
+        for r in mrows:
+            status_counts[r["status"]] = status_counts.get(r["status"], 0) + 1
+        summary.append({
+            "market": market, "accounts": len(mrows), "total_budget": round(total_budget, 2),
+            "spend_till_date": round(spend_till_date, 2), "forecasted_spend": round(forecasted_spend, 2),
+            "projected_spend": round(projected_spend, 2), "pacing": round(pacing, 4) if pacing is not None else None,
+            "status_counts": status_counts,
+        })
+    return summary
+
+
+def build_recommendations(rows: list[dict]) -> list[dict]:
+    """One recommendation per Over/Underpacing row — raise/lower the daily
+    spend to the tracker's own 'Avg Spend (Daily Budget needed)' figure to
+    land on budget by the flight end date. Tagged for real_governance's
+    Pacing-sourced proposals."""
+    recs = []
+    for r in rows:
+        if r["status"] not in ("Overpacing", "Underpacing"):
+            continue
+        if r.get("avg_daily_budget_needed") is None:
+            continue
+        direction = "Lower" if r["status"] == "Overpacing" else "Raise"
+        recs.append({
+            "account": r["account"], "platform": r["platform"], "market": r.get("market"),
+            "finding": f"{r['status']} — pacing {r['pacing']:.2f}x expected" if r.get("pacing") is not None else r["status"],
+            "evidence": f"Spend till date {r['spend_till_date']} vs forecasted {r['forecasted_spend']} "
+                        f"(day {r['days_passed']} of {r['total_days']})",
+            "expected": f"Forecasted spend {r['forecasted_spend']}",
+            "actual": f"Spend till date {r['spend_till_date']}, daily spend {r['daily_spend']}",
+            "proposed_change": f"{direction} the {r['account']} / {r['platform']} daily budget from "
+                                f"{r['daily_spend']} to {r['avg_daily_budget_needed']} to land on budget "
+                                f"by {r['end_date']}.",
+            "expected_impact": f"Budget difference of {r['budget_difference']}/day if unchanged.",
+            "pacing_deviation": round(r["pacing"] - 1.0, 4) if r.get("pacing") is not None else None,
+        })
+    return recs
+
+
+# ---- Validation against the tracker's own calculated sheet ----------------
+
+_TRACKER_COLUMN_MAP = {
+    "account": "account", "platform": "platform",
+    "spend till date": "spend_till_date", "forecasted spend": "forecasted_spend",
+    "avg spend": "avg_daily_budget_needed", "daily spend": "daily_spend",
+    "pacing": "pacing", "budget difference": "budget_difference", "status": "status",
+}
+
+
+def validate_against_tracker(tracker_df: pd.DataFrame, rows: list[dict], tolerance: float = 0.01) -> dict:
+    """Row-by-row comparison (by account+platform) between this agent's
+    computed rows and the uploaded workbook's own pre-calculated tracker
+    sheet. Returns matches/differences so a human can see exactly where —
+    and plausibly why — the two disagree (e.g. a tracker that doesn't cap
+    days passed on an ended flight)."""
+    norm_cols = {column_mapping._normalize(c): c for c in tracker_df.columns}
+    col_for = {}
+    for keyword, field in _TRACKER_COLUMN_MAP.items():
+        match = next((orig for norm, orig in norm_cols.items() if keyword in norm), None)
+        if match:
+            col_for[field] = match
+
+    if "account" not in col_for or "platform" not in col_for:
+        return {"status": "no_tracker_columns", "matches": 0, "differences": []}
+
+    rows_by_key = {(_clean_key(r["account"]), _clean_key(r["platform"])): r for r in rows}
+    matches, differences = 0, []
+    numeric_fields = ["spend_till_date", "forecasted_spend", "avg_daily_budget_needed",
+                       "daily_spend", "pacing", "budget_difference"]
+
+    for _, trow in tracker_df.iterrows():
+        key = (_clean_key(trow[col_for["account"]]), _clean_key(trow[col_for["platform"]]))
+        computed = rows_by_key.get(key)
+        if computed is None:
+            continue
+        row_diffs = []
+        for field in numeric_fields:
+            if field not in col_for:
+                continue
+            tracker_val = normalization.parse_currency(trow[col_for[field]])["amount"]
+            computed_val = computed.get(field)
+            if tracker_val is None or computed_val is None:
+                continue
+            if abs(tracker_val - computed_val) > tolerance:
+                reason = ""
+                if computed["status"] == "Flight ended":
+                    reason = "likely a tracker bug on ended flights (days passed not capped to total days)"
+                row_diffs.append({"field": field, "tracker_value": tracker_val,
+                                   "agent_value": computed_val, "reason": reason})
+        if "status" in col_for:
+            tracker_status = str(trow[col_for["status"]]).strip()
+            if tracker_status and tracker_status.lower() != str(computed["status"]).lower():
+                reason = ("likely a tracker bug on ended flights (days passed not capped to total days)"
+                          if computed["status"] == "Flight ended" else "")
+                row_diffs.append({"field": "status", "tracker_value": tracker_status,
+                                   "agent_value": computed["status"], "reason": reason})
+        if row_diffs:
+            differences.append({"account": computed["account"], "platform": computed["platform"], "diffs": row_diffs})
+        else:
+            matches += 1
+
+    return {"status": "ok", "matches": matches, "differences": differences}
+
+
+# ---- Anomaly detection on real daily spend ---------------------------------
+
+def detect_spend_anomalies(spend_df: pd.DataFrame, window: int = 7, z_threshold: float = 2.0) -> list[dict]:
+    """Spike/drop detection on REAL daily spend (no synthetic data): for
+    each account+platform's own spend time series, a day is flagged if its
+    cost is more than z_threshold rolling-standard-deviations from the
+    trailing `window`-day rolling mean (the day itself excluded from its
+    own baseline)."""
+    clean = normalize_spend(spend_df)
+    findings = []
+    for (account, platform), group in clean.groupby(["account", "platform"]):
+        series = group.sort_values("day").reset_index(drop=True)
+        for i in range(len(series)):
+            baseline = series.iloc[max(0, i - window):i]
+            if len(baseline) < 3:
+                continue
+            mean, std = baseline["cost"].mean(), baseline["cost"].std(ddof=0)
+            cost = series.loc[i, "cost"]
+            if pd.isna(std):
+                continue
+            if std == 0:
+                # A perfectly flat baseline: any deviation at all is
+                # anomalous (z-score is undefined, not "no anomaly").
+                flagged = cost != mean
+                z = float("inf") if cost > mean else (float("-inf") if cost < mean else 0.0)
+            else:
+                z = (cost - mean) / std
+                flagged = abs(z) >= z_threshold
+            if flagged:
+                findings.append({
+                    "account": account, "platform": platform, "market": series.loc[i, "market"],
+                    "date": series.loc[i, "day"], "cost": round(float(series.loc[i, "cost"]), 2),
+                    "rolling_mean": round(float(mean), 2), "z_score": round(float(z), 2),
+                    "anomaly_type": "spike" if z > 0 else "drop",
+                })
+    return findings

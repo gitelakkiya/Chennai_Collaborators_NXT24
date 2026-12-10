@@ -282,6 +282,51 @@ def build_monitoring_proposals(run_id: str = "provided-files") -> list[dict]:
     return proposals
 
 
+def build_pacing_proposals(run_id: str, recommendations: list[dict]) -> list[dict]:
+    """One proposal per agency_pacing.build_recommendations() entry (the
+    autonomous pacing agent, independent of QA/monitoring) — reuses the
+    same risk-tiering as QA/Monitoring, with the recommendation's own
+    pacing deviation (e.g. +32% over forecasted spend) standing in for the
+    QA/Monitoring pct_change signal."""
+    proposals = []
+    for rec in recommendations:
+        pct_change = rec.get("pacing_deviation")
+        identifier = f"{rec['account']}::{rec['platform']}"
+        risk_tier, risk_reason = assess_risk_tier("Pacing", identifier, rec["proposed_change"], pct_change)
+        proposals.append({
+            "queue_id": f"{run_id}::pacing::{rec['account']}::{rec['platform']}",
+            "run_id": run_id,
+            "source": "Pacing",
+            "line_item": f"{rec['account']} / {rec['platform']}" + (f" ({rec['market']})" if rec.get("market") else ""),
+            "finding": rec["finding"],
+            "evidence": rec["evidence"],
+            "expected": rec["expected"],
+            "actual": rec["actual"],
+            "proposed_change": rec["proposed_change"],
+            "expected_impact": rec["expected_impact"],
+            "risk_tier": risk_tier,
+            "risk_reason": risk_reason,
+        })
+    return proposals
+
+
+def submit_pacing_proposals(run_id: str, recommendations: list[dict], actor: str = "copilot") -> dict:
+    """Build and submit every current pacing recommendation as a proposal.
+    Safe to call repeatedly — see submit_for_approval."""
+    proposals = build_pacing_proposals(run_id, recommendations)
+    results = [submit_for_approval(p, actor) for p in proposals]
+    queued_locally = sum(1 for r in results if r["status"] == "queued_locally")
+    return {
+        "status": "ok" if queued_locally == 0 else "degraded",
+        "total": len(results),
+        "newly_queued": sum(1 for r in results if r["status"] == "queued"),
+        "already_queued": sum(1 for r in results if r["status"] == "already_queued"),
+        "queued_locally": queued_locally,
+        "warning": f"{queued_locally} proposal(s) could not reach DynamoDB and were saved locally instead."
+                   if queued_locally else None,
+    }
+
+
 def submit_for_approval(proposal: dict, actor: str = "copilot") -> dict:
     """Idempotent: if this exact queue_id already has a decision, leave it
     alone (re-running QA/monitoring must not wipe a human's prior decision).

@@ -63,6 +63,26 @@ CANONICAL_SCHEMAS = {
         "format": {"required": False, "aliases": ["format", "ad format", "creative format"]},
         "targeting": {"required": False, "aliases": ["targeting", "audience", "geo"]},
     },
+    # Agency pacing tracker (specialists/agency_pacing.py): one setup row
+    # per account+platform (flight dates, budget), one spend row per
+    # account+platform+day.
+    "pacing_setup": {
+        "account": {"required": True, "aliases": ["account name", "account", "advertiser"]},
+        "platform": {"required": True, "aliases": ["platform", "channel", "dsp", "media"]},
+        "market": {"required": True, "aliases": ["market", "country", "region"]},
+        "brand": {"required": False, "aliases": ["brand"]},
+        "start_date": {"required": True, "aliases": ["start date", "flight start", "start"]},
+        "end_date": {"required": True, "aliases": ["end date", "flight end", "end"]},
+        "total_budget": {"required": True, "aliases": [
+            "total budget", "budget", "flight budget", "booked budget"]},
+    },
+    "pacing_spend": {
+        "market": {"required": False, "aliases": ["market", "country", "region"]},
+        "day": {"required": True, "aliases": ["day", "date", "spend date"]},
+        "account": {"required": True, "aliases": ["account name", "account", "advertiser"]},
+        "cost": {"required": True, "aliases": ["cost", "spend", "amount spent", "daily spend"]},
+        "platform": {"required": True, "aliases": ["platform", "channel", "dsp", "media"]},
+    },
 }
 
 

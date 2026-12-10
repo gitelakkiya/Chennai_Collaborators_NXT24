@@ -1,5 +1,6 @@
 import sys
 import os
+from datetime import date, timedelta
 
 AGENT_DIR = os.path.join(os.path.dirname(__file__), "..", "app", "agent")
 sys.path.insert(0, os.path.abspath(AGENT_DIR))
@@ -13,7 +14,7 @@ from db import get_conn, init_schema
 import synthetic_data
 from specialists import (
     qa, monitoring, governance, evaluation, upload, provided_data, real_governance,
-    evaluation_real, column_mapping, generic_pipeline,
+    evaluation_real, column_mapping, generic_pipeline, agency_pacing,
 )
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
@@ -37,6 +38,9 @@ SEVERITY_COLOR = {
     "low": STATUS_GOOD, "info": STATUS_GOOD, "on pace": STATUS_GOOD,
     "underdelivering": STATUS_CRITICAL, "pending": STATUS_WARNING, "approved": STATUS_GOOD,
     "rejected": STATUS_CRITICAL,
+    # Agency pacing agent statuses (specialists/agency_pacing.py)
+    "overpacing": STATUS_CRITICAL, "underpacing": STATUS_WARNING, "on track": STATUS_GOOD,
+    "flight ended": STATUS_GOOD, "not started": STATUS_GOOD,
 }
 
 
@@ -120,13 +124,6 @@ def has_plan() -> bool:
 def has_real_data() -> bool:
     conn = get_conn()
     n = conn.execute("SELECT COUNT(*) AS n FROM provided_mp_dsp_match").fetchdf().iloc[0]["n"]
-    conn.close()
-    return n > 0
-
-
-def has_real_monitoring() -> bool:
-    conn = get_conn()
-    n = conn.execute("SELECT COUNT(*) AS n FROM pacing_results").fetchdf().iloc[0]["n"]
     conn.close()
     return n > 0
 
@@ -760,165 +757,152 @@ with _tab_map[TAB_QA]:
 # 4. Pacing & Monitoring (real pacing + SYNTHETIC anomaly detection)
 # =============================================================================
 with _tab_map[TAB_MONITOR]:
-    _run_id = st.session_state.get("active_run_id", "provided-files")
-    if not has_real_data():
-        st.info("No run yet — go to **Upload & Mapping** and click \"Run full review\" (or upload a new plan).")
+    st.caption(
+        "An autonomous pacing agent, independent of the QA tab above — its own upload, its "
+        "own deterministic formula (no LLM in any calculation), its own recommendations. "
+        "Upload a Setup sheet (one row per account+platform: budget, flight dates, market) "
+        "and a daily Spend sheet (one row per account+platform+day: cost) — one workbook or "
+        "two files, any column names, auto-detected by header. Anomaly detection below runs "
+        "on these real daily spend rows, not synthetic data."
+    )
+
+    pa_col1, pa_col2 = st.columns(2)
+    with pa_col1:
+        pacing_primary_upload = st.file_uploader(
+            "Agency tracker (Setup + Spend, one workbook — or Setup alone)",
+            type=EXCEL_TYPES, key="pacing_primary_upload")
+    with pa_col2:
+        pacing_secondary_upload = st.file_uploader(
+            "Spend file (optional — only if Setup and Spend are two separate files)",
+            type=EXCEL_TYPES, key="pacing_secondary_upload")
+
+    pacing_as_of = st.date_input(
+        "Reporting date (\"as of\") — defaults to yesterday", value=date.today() - timedelta(days=1),
+        key="pacing_as_of")
+
+    if pacing_primary_upload is None:
+        st.info("Upload an agency tracker workbook (or Setup + Spend files) to run the pacing agent.")
     else:
-        st.caption(
-            "Pacing is computed live from real DSP delivery (the agreed pacing doc's formula) "
-            "against the real media plan budget and flight dates. Daily history below is "
-            "**SYNTHETIC** — none of the provided files contain day-by-day delivery, only "
-            "point-in-time snapshots."
+        source = agency_pacing.ExcelPacingSource(
+            pacing_primary_upload.getvalue(), pacing_primary_upload.name,
+            pacing_secondary_upload.getvalue() if pacing_secondary_upload is not None else None,
+            pacing_secondary_upload.name if pacing_secondary_upload is not None else None,
         )
-        if st.button("Run pacing + anomaly detection", type="primary"):
-            def _run_pacing_and_monitoring():
-                from specialists import pacing_engine, synthetic_monitoring
-                pacing_engine.run_pacing_check()
-                synthetic_monitoring.run_monitoring()
+        classified = _run_safely(source.load, friendly="Could not read the uploaded pacing file(s).")
 
-            with st.spinner("Computing pacing and generating/detecting synthetic daily history..."):
-                outcome = _run_safely(_run_pacing_and_monitoring,
-                                       friendly="Could not run pacing + anomaly detection.")
-            if outcome is not None:
-                st.session_state["last_execution_path"] = "local tools (direct, deterministic pipeline)"
-                st.rerun()
+        if classified is not None:
+            setup_mapping, setup_canonical = agency_pacing.map_setup(classified["setup"])
+            spend_mapping, spend_canonical = agency_pacing.map_spend(classified["spend"])
 
-        if not has_real_monitoring():
-            st.info("Click \"Run pacing + anomaly detection\" to compute this.")
-        else:
-            import json as _json
+            if classified["setup"] is None:
+                st.error("Could not find a Setup sheet (needs Account/Platform/Market/Start/End/Budget columns).")
+            elif setup_canonical is None:
+                st.markdown("**Setup sheet column mapping** (unsure about some required fields — confirm below):")
+                setup_mapping = _mapping_editor("pacing_setup", classified["setup"], "pacing-setup")
+                setup_canonical = (column_mapping.apply_mapping(classified["setup"]["dataframe"], setup_mapping)
+                                    if not any(m["required"] and not m["matched_column"] for m in setup_mapping)
+                                    else None)
+            if classified["spend"] is None:
+                st.error("Could not find a Spend sheet (needs Account/Platform/Day/Cost columns).")
+            elif spend_canonical is None:
+                st.markdown("**Spend sheet column mapping** (unsure about some required fields — confirm below):")
+                spend_mapping = _mapping_editor("pacing_spend", classified["spend"], "pacing-spend")
+                spend_canonical = (column_mapping.apply_mapping(classified["spend"]["dataframe"], spend_mapping)
+                                    if not any(m["required"] and not m["matched_column"] for m in spend_mapping)
+                                    else None)
 
-            conn = get_conn()
-            pacing = conn.execute("SELECT * FROM pacing_results WHERE run_id = ?", [_run_id]).fetchdf()
-            daily = conn.execute(
-                "SELECT * FROM synthetic_daily_history WHERE run_id = ? ORDER BY io_id, day_index", [_run_id]
-            ).fetchdf()
-            answer_key = conn.execute("SELECT * FROM synthetic_answer_key WHERE run_id = ?", [_run_id]).fetchdf()
-            findings = conn.execute("SELECT * FROM monitoring_findings WHERE run_id = ?", [_run_id]).fetchdf()
-            conn.close()
+            if classified["tracker"] is not None:
+                st.caption(f"ℹ️ Also found a pre-calculated tracker sheet ('{classified['tracker']['sheet_used']}') "
+                           "— see the Evaluation tab for an agent-vs-tracker comparison.")
 
-            # Every (io_id, date) flagged by ANY finding — used both to mark chart
-            # points and to exclude anomalous days when computing a clean baseline
-            # for the action feed below.
-            anomaly_by_day = {}
-            for _, f in findings.iterrows():
-                for d in _json.loads(f["evidence_days"]):
-                    anomaly_by_day[(f["io_id"], d["date"])] = f["anomaly_type"]
+            if setup_canonical is not None and spend_canonical is not None:
+                if st.button("▶️ Run pacing agent", type="primary"):
+                    def _run_agent():
+                        result = agency_pacing.compute_pacing_table(setup_canonical, spend_canonical, as_of=pacing_as_of)
+                        result["unplanned"] = agency_pacing.detect_unplanned_spend(setup_canonical, spend_canonical)
+                        result["market_summary"] = agency_pacing.compute_market_summary(result["rows"])
+                        result["recommendations"] = agency_pacing.build_recommendations(result["rows"])
+                        result["anomalies"] = agency_pacing.detect_spend_anomalies(spend_canonical)
+                        if classified["tracker"] is not None:
+                            tracker_mapped = classified["tracker"]["dataframe"]
+                            result["tracker_validation"] = agency_pacing.validate_against_tracker(
+                                tracker_mapped, result["rows"])
+                        else:
+                            result["tracker_validation"] = None
+                        return result
 
-            # ---- 1. Pacing table ----
-            st.subheader("📊 Pacing (real data)")
-            if not pacing.empty:
-                st.caption(f"Source: {pacing.iloc[0]['source']}")
-                st.code(pacing.iloc[0]["formula"] + "\nThresholds: " + pacing.iloc[0]["thresholds"], language=None)
+                    with st.spinner("Computing pacing, recommendations, and anomaly detection..."):
+                        outcome = _run_safely(_run_agent, friendly="Could not run the pacing agent.")
+                    if outcome is not None:
+                        st.session_state["pacing_agent_result"] = outcome
+                        st.session_state["last_execution_path"] = "local tools (direct, deterministic pacing agent)"
 
-            def _status_color(row):
-                color = severity_color(row["status"])
-                return [f"color: {color}; font-weight: 600" if col == "status" else "" for col in row.index]
-
-            st.dataframe(
-                pacing[["mp_row_id", "io_id", "budget", "flight_start", "flight_end", "spend_to_date",
-                        "expected_spend_to_date", "pacing_ratio", "status", "evidence"]]
-                .rename(columns={"spend_to_date": "observed spend", "expected_spend_to_date": "projected spend"})
-                .style.apply(_status_color, axis=1),
-                use_container_width=True, hide_index=True,
-            )
-
-            st.divider()
-
-            # ---- 2. Charts: daily metric with rolling baseline band + anomalies marked ----
-            st.subheader("📈 Daily delivery (SYNTHETIC) with anomalies")
-            if daily.empty:
-                st.info("No synthetic daily history (no matched line item to generate it for).")
-            else:
-                import plotly.graph_objects as go
-
-                metric = st.selectbox("Metric", ["spend", "impressions", "clicks", "conversions", "ctr", "cpa"], index=0)
-                io_options = sorted(daily["io_id"].unique())
-                for io_id in io_options:
-                    series = daily[daily["io_id"] == io_id].sort_values("day_index")
-                    s = series[metric]
-                    baseline_mean = s.shift(1).rolling(7, min_periods=3).mean()
-                    baseline_std = s.shift(1).rolling(7, min_periods=3).std()
-                    upper, lower = baseline_mean + 2.5 * baseline_std, baseline_mean - 2.5 * baseline_std
-
-                    fig = go.Figure()
-                    fig.add_trace(go.Scatter(x=series["date"], y=upper, mode="lines", line=dict(width=0),
-                                              showlegend=False, hoverinfo="skip"))
-                    fig.add_trace(go.Scatter(x=series["date"], y=lower, mode="lines", line=dict(width=0),
-                                              fill="tonexty", fillcolor="rgba(106,76,226,0.12)",
-                                              name="Projected baseline band (±2.5σ)"))
-                    fig.add_trace(go.Scatter(x=series["date"], y=s, mode="lines+markers", name=f"{metric} (observed)",
-                                              line=dict(color=COLOR_TARGETING, width=2), marker=dict(size=5)))
-
-                    flagged = series[series.apply(lambda r: (r["io_id"], r["date"]) in anomaly_by_day, axis=1)]
-                    if not flagged.empty:
-                        fig.add_trace(go.Scatter(
-                            x=flagged["date"], y=flagged[metric], mode="markers+text", name="Anomaly",
-                            marker=dict(symbol="star", size=14, color=STATUS_CRITICAL,
-                                        line=dict(width=1, color="white")),
-                            text=[anomaly_by_day[(r["io_id"], r["date"])] for _, r in flagged.iterrows()],
-                            textposition="top center",
-                        ))
-
-                    fig.update_layout(
-                        title=f"Line item {io_id} — {metric} (SYNTHETIC)", height=320,
-                        yaxis_title=metric, xaxis_title="", showlegend=True,
-                        margin=dict(t=40, b=20),
-                    )
-                    st.plotly_chart(fig, use_container_width=True)
-
-                with st.expander("Show raw daily data (table view)"):
-                    st.dataframe(daily, use_container_width=True, hide_index=True)
-                with st.expander("Show planted anomaly answer key (SYNTHETIC ground truth)"):
-                    st.dataframe(answer_key, use_container_width=True, hide_index=True)
+        if "pacing_agent_result" in st.session_state:
+            result = st.session_state["pacing_agent_result"]
+            rows = result["rows"]
 
             st.divider()
+            st.subheader(f"📊 Pacing — as of {result['as_of']}")
 
-            # ---- 3. Action feed ----
-            st.subheader(f"🔔 Action feed — {len(findings)} grouped finding(s) (no approvals queued yet)")
-            if findings.empty:
-                st.success("No anomalies detected.")
+            table_df = pd.DataFrame(rows)[[
+                "date", "market", "platform", "account", "start_date", "end_date", "total_days", "days_passed",
+                "total_budget", "spend_till_date", "forecasted_spend", "avg_daily_budget_needed", "daily_spend",
+                "pacing", "budget_difference", "status", "projected_spend", "projected_over_under",
+            ]].rename(columns={
+                "date": "Date", "market": "Market", "platform": "Platform", "account": "Account",
+                "start_date": "Start", "end_date": "End", "total_days": "Total Days", "days_passed": "Days Passed",
+                "total_budget": "Total Budget", "spend_till_date": "Spend till date",
+                "forecasted_spend": "Forecasted Spend", "avg_daily_budget_needed": "Avg Spend (Daily Budget)",
+                "daily_spend": "Daily Spend", "pacing": "Pacing", "budget_difference": "Budget Difference",
+                "status": "Status", "projected_spend": "Projected end-of-flight spend (extra)",
+                "projected_over_under": "Projected over/under vs budget (extra)",
+            })
+
+            def _pacing_status_color(row):
+                color = severity_color(row["Status"].split(" - ")[0] if " - " in row["Status"] else row["Status"])
+                return [f"color: {color}; font-weight: 600" if col == "Status" else "" for col in row.index]
+
+            st.dataframe(table_df.style.apply(_pacing_status_color, axis=1), use_container_width=True, hide_index=True)
+
+            if result["flags"]:
+                st.warning(f"{len(result['flags'])} account(s) in Setup had no matching Spend rows: " +
+                           ", ".join(f"{f['account']} / {f['platform']}" for f in result["flags"]))
+            if result["unplanned"]:
+                st.error(f"⚠️ Unplanned spend — {len(result['unplanned'])} account+platform combination(s) in the "
+                         "Spend sheet never appear in Setup:")
+                st.dataframe(pd.DataFrame(result["unplanned"]), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("📍 Per-market summary")
+            st.dataframe(pd.DataFrame(result["market_summary"]), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader(f"💡 Recommendations — {len(result['recommendations'])} over/underpacing account(s)")
+            if not result["recommendations"]:
+                st.success("Every account is On Track — no recommendations.")
             else:
-                def _is_missing(v):
-                    return v is None or (isinstance(v, float) and pd.isna(v))
-
-                def _fmt_money(v):
-                    return "n/a" if _is_missing(v) else f"${v:,.0f}"
-
-                def _fmt_pct(v):
-                    return "n/a" if _is_missing(v) else f"{v:.2%}"
-
-                for _, f in findings.iterrows():
-                    flagged_days = _json.loads(f["evidence_days"]) if isinstance(f["evidence_days"], str) else f["evidence_days"]
-                    # Baseline = this line item's own non-anomalous days (excludes
-                    # every day flagged by ANY finding, not just this one) — never
-                    # a flagged day, so "projected" never equals "observed".
-                    clean = daily[(daily["io_id"] == f["io_id"])
-                                  & (~daily.apply(lambda r: (r["io_id"], r["date"]) in anomaly_by_day, axis=1))]
-                    baseline = {"spend": clean["spend"].median(), "ctr": clean["ctr"].median(),
-                                "cpa": clean["cpa"].median()} if not clean.empty else {"spend": None, "ctr": None, "cpa": None}
-                    valid_cpas = [d["cpa"] for d in flagged_days if not _is_missing(d["cpa"])]
-                    actual = {"spend": sum(d["spend"] for d in flagged_days) / len(flagged_days),
-                              "ctr": sum(d["ctr"] for d in flagged_days) / len(flagged_days),
-                              "cpa": (sum(valid_cpas) / len(valid_cpas)) if valid_cpas else None}
+                for rec in result["recommendations"]:
                     with st.container(border=True):
-                        st.markdown(
-                            f"<span style='color:{STATUS_CRITICAL}'>●</span> "
-                            f"**{f['anomaly_type'].replace('_', ' ').title()}** · Line item `{f['io_id']}` "
-                            f"· first seen {f['first_seen']}, last seen {f['last_seen']}, {f['occurrence_count']} day(s) "
-                            f"· detector: {f['detector']}",
-                            unsafe_allow_html=True,
-                        )
-                        st.caption(f["description"] + "  (SYNTHETIC data)")
-                        cc1, cc2 = st.columns(2)
-                        cc1.markdown(f"**Projected (baseline, non-anomalous days):** spend {_fmt_money(baseline['spend'])}, "
-                                     f"CTR {_fmt_pct(baseline['ctr'])}, CPA {_fmt_money(baseline['cpa'])}")
-                        cc2.markdown(f"**Observed (avg over flagged day(s)):** spend {_fmt_money(actual['spend'])}, "
-                                     f"CTR {_fmt_pct(actual['ctr'])}, CPA {_fmt_money(actual['cpa'])}")
-                        st.markdown(f"**Evidence:** {f['occurrence_count']} day(s) between {f['first_seen']} and {f['last_seen']} "
-                                    f"(synthetic daily history, line item `{f['io_id']}`)")
-                        st.markdown(f"**Likely cause:** {f['likely_cause']}")
-                        st.markdown(f"**Recommended action:** {f['recommended_action']}")
+                        st.markdown(f"**{rec['account']} / {rec['platform']}** ({rec.get('market', 'n/a')}) — {rec['finding']}")
+                        st.caption(rec["evidence"])
+                        st.markdown(f"**Proposed change:** {rec['proposed_change']}")
+                        st.markdown(f"**Expected impact:** {rec['expected_impact']}")
+                if st.button("Submit recommendations to Approval Queue"):
+                    queue_result = _run_safely(
+                        real_governance.submit_pacing_proposals, "pacing-agent", result["recommendations"],
+                        friendly="Could not submit pacing recommendations to the approval queue.",
+                    )
+                    if queue_result is not None:
+                        st.success(f"✅ {queue_result['newly_queued']} newly queued, "
+                                   f"{queue_result['already_queued']} already queued (Source: Pacing).")
+
+            st.divider()
+            st.subheader(f"📈 Anomaly detection (real daily spend) — {len(result['anomalies'])} finding(s)")
+            st.caption("Spike/drop vs. each account+platform's own trailing rolling baseline — no synthetic data.")
+            if not result["anomalies"]:
+                st.success("No spend anomalies detected.")
+            else:
+                st.dataframe(pd.DataFrame(result["anomalies"]), use_container_width=True, hide_index=True)
 
 # =============================================================================
 # 5. Approval Queue
@@ -1084,6 +1068,39 @@ with _tab_map[TAB_EVAL]:
         else:
             st.caption(qa_eval["note"])
             st.dataframe(pd.DataFrame(qa_eval["mapped"]), use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("🤖 Agent vs tracker — pacing agent validation")
+    st.caption(
+        "If the pacing agent's uploaded workbook also contains the agency tracker's own "
+        "pre-calculated sheet (Spend till date / Pacing / Status columns), its numbers are "
+        "compared row-by-row (by account+platform, tolerance 0.01) against this agent's own "
+        "computed values."
+    )
+    _pacing_result = st.session_state.get("pacing_agent_result")
+    if _pacing_result is None:
+        st.info("No pacing agent run yet — go to **Pacing & Monitoring** and run it on a workbook "
+                "that includes a tracker sheet.")
+    else:
+        validation = _pacing_result.get("tracker_validation")
+        if validation is None:
+            st.info("The uploaded pacing workbook had no detected tracker sheet to validate against.")
+        elif validation["status"] == "no_tracker_columns":
+            st.warning("A tracker-like sheet was detected but its Account/Platform columns couldn't be identified.")
+        else:
+            c1, c2 = st.columns(2)
+            c1.metric("Rows matching exactly", validation["matches"])
+            c2.metric("Rows with a difference", len(validation["differences"]))
+            if validation["differences"]:
+                for diff in validation["differences"]:
+                    with st.container(border=True):
+                        st.markdown(f"**{diff['account']} / {diff['platform']}**")
+                        for d in diff["diffs"]:
+                            reason = f" — {d['reason']}" if d["reason"] else ""
+                            st.markdown(f"- **{d['field']}**: tracker = `{d['tracker_value']}`, "
+                                        f"agent = `{d['agent_value']}`{reason}")
+            else:
+                st.success("Every matched row agrees with the tracker within tolerance.")
 
 # =============================================================================
 # 8. Copilot
