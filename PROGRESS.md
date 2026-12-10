@@ -1,6 +1,6 @@
 # Progress — Campaign QA & Monitoring Copilot (NXT24 Challenge N11)
 
-Status as of Step 10 (fix: generic Upload & Mapping now auto-detects the real client's exact file layouts and gives identical results to Run full review — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
+Status as of Step 11 (12-scenario test matrix against the real provided files, renamed-column media plans now route through the real 48-rule engine too — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
 
 ## What's built and working
 
@@ -77,6 +77,32 @@ Status as of Step 10 (fix: generic Upload & Mapping now auto-detects the real cl
 - **Tests added** (`test_generic_pipeline.py`, 6 new): a synthetic 2-sheet DV360 SDF fixture reproducing the exact `io_id` bug end-to-end (detection, correct `Io Id` vs. `Line Item Id` values, full pipeline run without the KeyError), a 0.7-confidence-suppression test, and two parity tests against the real client files asserting the generic Upload & Mapping path now produces byte-identical results to `Run full review`. Full suite: 50 passed.
 - Cleared the stale mapping profile the user's earlier failed attempt had already saved (confirm_mapping saves whatever the human last edited in the UI, including an accidental bad mapping, even when the pipeline run after it then crashes) — a profile from a prior broken run would otherwise keep reusing itself.
 
+### Step 11 — Scenario test matrix against the real provided files ("stop the one-bug-at-a-time cycle")
+- **Ask**: build 12 realistic variants of the real provided files (budget changed, date shifted, columns renamed, dates DD/MM, a plan line deleted, an extra unmatched plan line, an IO paused, brand safety filled in, currency-formatted budgets, no checklist uploaded, broken files), with the expected outcome written *before* running each one, drive every variant through the SAME upload path the UI uses, and fix the code until all 12 pass.
+- **Variant files are built from already-evaluated cell values, not a direct edit of the real file**: the real media brief's `Start Date` column (and MP-row64's budget cell) are formulas with an external workbook link (`[1]Dropdown`) — loading the real `.xlsx` with `openpyxl` and resaving it (needed to mutate a cell) silently drops the cached formula results, which pandas' reader depends on. `tests/test_scenario_matrix.py`'s `_mp_variant_bytes` instead reconstructs a fresh, literal-valued workbook from `pd.read_excel`'s already-evaluated values, mutating only the cells a scenario calls for. The DSP export's sheets have no formulas, so `_sdf_variant_bytes` mutates the real file directly.
+- **`_route_and_run` mirrors `dashboard/app.py`'s `_confirm_and_run` branching exactly** (`mp_is_provided`/`dsp_is_sdf`/`mp_soft_provided` → `run_provided_pair_pipeline` / `run_provided_pair_pipeline_with_mp_df` / `run_generic_pipeline`), calling `generic_pipeline.ingest_and_map` and the same production routing functions the dashboard calls — not a test-only shortcut.
+- **New "soft provided" path for scenario 4 (renamed columns)**: a media plan that no longer matches the real template's exact signature (columns renamed) but still has its `line_name`/`budget`/`start_date`/`end_date` resolved at ≥0.9 confidence by the generic column mapper, *and* is paired with a confirmed real DV360 SDF export, is now treated as the real template under different column names — routed through the same 48-rule engine via two new functions: `generic_pipeline.canonical_mp_df_to_internal` (translates the generically-mapped canonical MP dataframe into the internal schema the 48-rule engine expects; `purchase_type`/`frequency_raw` have no generic-schema equivalent, so the 2 rules that depend on them honestly report "Can't check" instead of guessing) and `generic_pipeline.run_provided_pair_pipeline_with_mp_df` (same orchestration as `run_provided_pair_pipeline`, for a caller that already has the internal-schema MP dataframe). `generic_pipeline.mp_core_fields_high_confidence` makes the routing decision; `dashboard/app.py` wires it into a new `mp_soft_provided` branch with its own confirmation message.
+- **2 real bugs the scenario matrix caught and fixed** (not hypothetical — both reproduced by an actual scenario run before being fixed):
+  1. `run_provided_pair_pipeline_with_mp_df` crashed with `IndexError` on a renamed-column media plan: `pacing_engine.run_pacing_check` and `synthetic_monitoring.run_monitoring` silently re-read the *bundled* real files' `mp_row_id`s (`provided_data.load_media_plan()`) when passed no override, instead of the uploaded run's own `mp_df`/`io_df` — a mismatch that only surfaces once the uploaded data's row ids actually differ from the bundled file's. Fixed by threading the real `mp_df`/`io_df` through both calls.
+  2. The same renamed-column scenario reported 2 spurious "frequency cap" fails (rules 19/43) that shouldn't exist: the generic schema has no frequency field, so `canonical_mp_df_to_internal` sets `frequency_raw=None` — but `_frequency_is_placeholder` only recognized the real template's literal unfilled-placeholder text ("write in frequency"), not a missing value, so `None` fell through to being evaluated as a real (failing) answer instead of "Can't check". Fixed by treating `None` the same as the placeholder.
+- Also found and fixed in the course of building the harness (both inert for the committed real files, but real defects): `run_pacing_check`/`run_monitoring` always loading the bundled DSP export instead of an uploaded one, independent of bug #1 above (pacing specifically — monitoring was the one that crashed first).
+- **Tests added** (`tests/test_scenario_matrix.py`, 14 new): all 12 scenarios, including the SDF/media-plan mutation helpers. Full suite: 64 passed.
+
+| # | Scenario | Expected (written before running) | Result |
+|---|---|---|---|
+| 1 | Original files | 3 purchased, 2 matched, AXM unmatched, 7 fails | ✅ pass |
+| 2 | Budget +20% on one matched line | still matched + budget mismatch fail (rule 10) | ✅ pass |
+| 3 | Flight date shifted +3 days | still matched + date mismatch fail (rule 15) | ✅ pass |
+| 4 | Plan columns renamed | auto-mapped (soft provided), same 7 fails as #1 | ✅ pass (after the 2 bug fixes above) |
+| 5 | Dates as DD/MM strings | identical to #1 (both real dates have day>12, unambiguous) | ✅ pass |
+| 6 | A purchased plan line deleted | its IO now shows "DSP IO not in media plan" (new rule_id=0 finding) | ✅ pass |
+| 7 | Extra plan line, no matching IO | reported unmatched, same mechanism as MP-row64/AXM | ✅ pass |
+| 8 | DSP IO status → Paused | rule 9 (Status) newly fails; 7→8 fails | ✅ pass |
+| 9 | Brand Safety filled in on one line | rule 27 passes for that line; 7→6 fails | ✅ pass |
+| 10 | Currency symbols / thousands separators in budgets | identical to #1 | ✅ pass |
+| 11 | Real MP + non-SDF DSP (no checklist applicable) | generic 6-check fallback, clearly labelled (not the 48-rule checklist) | ✅ pass |
+| 12 | Broken files: unmappable required column / empty file / wrong extension | clear error/block, never a crash | ✅ pass |
+
 ## What's committed
 
 | Commit | What |
@@ -96,6 +122,7 @@ Status as of Step 10 (fix: generic Upload & Mapping now auto-detects the real cl
 | `68ff313` | Step 9: demo polish — unified tab flow, persistent context banner, single primary "Run full review" action with genuine per-step progress, consistent severity/Observed-vs-Projected labeling, no raw IDs/jargon in headings |
 | `eac7b37` | Record Step 9 commit hash in PROGRESS.md |
 | `df28a9e` | Step 10: fix KeyError 'io_id' — auto-detect and route recognizable real-client layouts (DV360 SDF, media brief) to dedicated parsers, required-field block message, 0.7-confidence suggestion floor, budget-column alias preference, parity with Run full review |
+| `4fecb68` | Step 11: 12-scenario test matrix against the real provided files; route renamed-column media plans through the real 48-rule engine; fix 2 matching/data-gap bugs the matrix caught |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
