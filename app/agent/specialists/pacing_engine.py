@@ -58,14 +58,21 @@ def _status(ratio: float | None) -> str:
     return "Underdelivering"
 
 
-def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None = None) -> list[dict]:
+def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None = None,
+                    spend_by_io: dict | None = None, source: str | None = None) -> list[dict]:
     """Compute live pacing for every Phase 1 match. Unmatched media plan
     lines are reported as "Can't check" (no DSP line item to pace), never
     silently dropped — same honesty convention as the QA engine.
+
+    spend_by_io lets callers outside the real-provided-files path (e.g. the
+    generic pipeline, which has no separate pacing doc) supply spend-to-date
+    straight from their own canonical DSP export instead of the pacing doc.
     """
     as_of = as_of or date.today()
-    spend_df = load_pacing_doc_spend()
-    spend_by_io = dict(zip(spend_df["io_id"], spend_df["spend_to_date"]))
+    source = source or PACING_SOURCE
+    if spend_by_io is None:
+        spend_df = load_pacing_doc_spend()
+        spend_by_io = dict(zip(spend_df["io_id"], spend_df["spend_to_date"]))
 
     rows = []
     for m in matches:
@@ -78,7 +85,7 @@ def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None 
                 "flight_start": None, "flight_end": None, "duration_days": None,
                 "spend_to_date": None, "expected_spend_to_date": None, "pacing_ratio": None,
                 "status": "Can't check", "evidence": "No matched DSP insertion order (see Phase 1 QA)",
-                "source": PACING_SOURCE, "formula": PACING_FORMULA, "thresholds": PACING_THRESHOLDS,
+                "source": source, "formula": PACING_FORMULA, "thresholds": PACING_THRESHOLDS,
             })
             continue
 
@@ -96,7 +103,7 @@ def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None 
                 "flight_start": start, "flight_end": end, "duration_days": None,
                 "spend_to_date": spend, "expected_spend_to_date": None, "pacing_ratio": None,
                 "status": "Can't check", "evidence": "Missing budget, flight dates, or spend-to-date",
-                "source": PACING_SOURCE, "formula": PACING_FORMULA, "thresholds": PACING_THRESHOLDS,
+                "source": source, "formula": PACING_FORMULA, "thresholds": PACING_THRESHOLDS,
             })
             continue
 
@@ -118,32 +125,34 @@ def compute_pacing(matches: list[dict], io_df: pd.DataFrame, as_of: date | None 
             "spend_to_date": spend, "expected_spend_to_date": (expected_pct * budget) if expected_pct is not None else None,
             "pacing_ratio": ratio, "status": status,
             "evidence": f"Pacing Sheet_Test.xlsx Sweden sheet, Io Id {io_id}, as of {as_of.isoformat()}",
-            "source": PACING_SOURCE, "formula": PACING_FORMULA, "thresholds": PACING_THRESHOLDS,
+            "source": source, "formula": PACING_FORMULA, "thresholds": PACING_THRESHOLDS,
         })
     return rows
 
 
-def run_pacing_check() -> dict:
+def run_pacing_check(run_id: str = "provided-files") -> dict:
     """Entry point: reuse Phase 1's saved matches, compute live pacing, persist."""
     from db import get_conn, init_schema
     from specialists import provided_data
 
     init_schema()
     conn = get_conn()
-    matches = conn.execute("SELECT * FROM provided_mp_dsp_match").fetchdf().to_dict("records")
+    matches = conn.execute(
+        "SELECT * FROM provided_mp_dsp_match WHERE run_id = ?", [run_id]
+    ).fetchdf().to_dict("records")
     conn.close()
 
     dsp = provided_data.load_dsp_export()
     rows = compute_pacing(matches, dsp["io"])
 
     conn = get_conn()
-    conn.execute("DELETE FROM pacing_results")
+    conn.execute("DELETE FROM pacing_results WHERE run_id = ?", [run_id])
     for r in rows:
         conn.execute(
-            "INSERT INTO pacing_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO pacing_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [r["mp_row_id"], r["io_id"], r["budget"], r["flight_start"], r["flight_end"],
              r["duration_days"], r["spend_to_date"], r["expected_spend_to_date"], r["pacing_ratio"],
-             r["status"], r["evidence"], r["source"], r["formula"], r["thresholds"]],
+             r["status"], r["evidence"], r["source"], r["formula"], r["thresholds"], run_id],
         )
     conn.close()
 

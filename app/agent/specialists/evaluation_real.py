@@ -66,7 +66,7 @@ def categorize_qa_fail(description: str) -> tuple[str | None, int]:
     return best_category, best_score
 
 
-def evaluate_qa_against_categories() -> dict:
+def evaluate_qa_against_categories(run_id: str = "provided-files") -> dict:
     """Map every real QA fail to its closest known error category. This is a
     categorization aid, NOT a scored evaluation — there is no per-rule
     ground truth file to compute precision/recall against, only a free-text
@@ -74,7 +74,7 @@ def evaluate_qa_against_categories() -> dict:
     from db import get_conn
 
     conn = get_conn()
-    fails = conn.execute("SELECT * FROM provided_qa_findings WHERE status = 'fail'").fetchdf()
+    fails = conn.execute("SELECT * FROM provided_qa_findings WHERE status = 'fail' AND run_id = ?", [run_id]).fetchdf()
     conn.close()
 
     mapped = []
@@ -102,7 +102,7 @@ def evaluate_qa_against_categories() -> dict:
     }
 
 
-def evaluate_anomalies_against_answer_key() -> dict:
+def evaluate_anomalies_against_answer_key(run_id: str = "provided-files") -> dict:
     """Precision/recall of the real anomaly_detect findings against the
     SYNTHETIC planted answer key. Reuses synthetic_monitoring.evaluate_detection
     for hit/miss logic, adding precision/recall and a plain-language reason
@@ -110,8 +110,8 @@ def evaluate_anomalies_against_answer_key() -> dict:
     from db import get_conn
 
     conn = get_conn()
-    findings_df = conn.execute("SELECT * FROM monitoring_findings").fetchdf()
-    answer_key_df = conn.execute("SELECT * FROM synthetic_answer_key").fetchdf()
+    findings_df = conn.execute("SELECT * FROM monitoring_findings WHERE run_id = ?", [run_id]).fetchdf()
+    answer_key_df = conn.execute("SELECT * FROM synthetic_answer_key WHERE run_id = ?", [run_id]).fetchdf()
     conn.close()
 
     if answer_key_df.empty:

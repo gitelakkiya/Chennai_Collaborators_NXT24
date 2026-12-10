@@ -708,11 +708,12 @@ def run_provided_pre_launch_qa() -> dict:
     }
 
 
-def ingest_provided_files() -> dict:
+def ingest_provided_files(run_id: str = "provided-files") -> dict:
     """Run the Phase 1 pipeline and persist the match table + QA findings to
-    DuckDB, replacing any previous ingestion. This is the function exposed to
-    the agent/dashboard — run_provided_pre_launch_qa() itself is pure and has
-    no DB side effects, so it stays easy to unit test.
+    DuckDB, replacing any previous ingestion for this run_id (other runs'
+    data is untouched). This is the function exposed to the agent/dashboard —
+    run_provided_pre_launch_qa() itself is pure and has no DB side effects, so
+    it stays easy to unit test.
     """
     from db import get_conn, init_schema
 
@@ -720,26 +721,26 @@ def ingest_provided_files() -> dict:
     result = run_provided_pre_launch_qa()
 
     conn = get_conn()
-    conn.execute("DELETE FROM provided_mp_dsp_match")
-    conn.execute("DELETE FROM provided_qa_findings")
+    conn.execute("DELETE FROM provided_mp_dsp_match WHERE run_id = ?", [run_id])
+    conn.execute("DELETE FROM provided_qa_findings WHERE run_id = ?", [run_id])
 
     for m in result["matches"]:
         conn.execute(
-            "INSERT INTO provided_mp_dsp_match VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO provided_mp_dsp_match VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [m["mp_row_id"], m["media"], m["format"], float(m["planned_budget"]),
              m["io_id"] if pd.notna(m["io_id"]) else None,
-             float(m["confidence"]) if pd.notna(m["confidence"]) else None, m["method"]],
+             float(m["confidence"]) if pd.notna(m["confidence"]) else None, m["method"], run_id],
         )
     for f in result["findings"]:
         conn.execute(
-            "INSERT INTO provided_qa_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO provided_qa_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [f["rule_id"], f["level"], f["description"], f["status"],
              str(f["expected"]) if f["expected"] is not None else None,
              str(f["actual"]) if f["actual"] is not None else None,
              f["evidence"], f["source"], f.get("severity"), f.get("fix"), f.get("unlocked_by"),
              f["mp_row_id"],
              f["io_id"] if pd.notna(f["io_id"]) else None,
-             float(f["match_confidence"]) if pd.notna(f["match_confidence"]) else None],
+             float(f["match_confidence"]) if pd.notna(f["match_confidence"]) else None, run_id],
         )
     conn.close()
 

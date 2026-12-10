@@ -196,6 +196,21 @@ with st.sidebar:
                    "tracking_gap (threshold = min clicks before zero conversions is suspicious).")
 
     st.divider()
+    st.header("Active run")
+    st.caption("Every upload below creates its own run; pick which one the tabs show.")
+    try:
+        _runs = real_governance.list_runs()
+    except Exception:
+        _runs = [{"run_id": "provided-files"}]
+    _run_ids = [r["run_id"] for r in _runs]
+    _default_idx = _run_ids.index(st.session_state.get("active_run_id", "provided-files")) if \
+        st.session_state.get("active_run_id", "provided-files") in _run_ids else 0
+    st.session_state["active_run_id"] = st.selectbox(
+        "Run", _run_ids, index=_default_idx,
+        format_func=lambda rid: rid if rid != "provided-files" else "provided-files (real client files)",
+    )
+
+    st.divider()
     st.header("0. Real client files (agentcore/data/provided/)")
     st.caption(
         "Loads the real media brief, DSP SDF export, and QA checklist already "
@@ -271,12 +286,7 @@ with st.sidebar:
             with st.expander(f"⚠️ {entry['time']} — {entry['file']}{rows_note}"):
                 st.dataframe(entry["issues"], use_container_width=True)
 
-if not has_plan() and not has_real_data():
-    st.info(
-        "No media plan loaded yet. Click \"Ingest provided files\" to use the real "
-        "client files, or generate a sample campaign from the sidebar."
-    )
-    st.stop()
+_no_data_loaded = not has_plan() and not has_real_data()
 
 def has_real_monitoring() -> bool:
     conn = get_conn()
@@ -285,7 +295,8 @@ def has_real_monitoring() -> bool:
     return n > 0
 
 
-tabs = ["Real Data QA"] if has_real_data() else []
+tabs = ["Generic Upload"]
+tabs += ["Real Data QA"] if has_real_data() else []
 tabs += ["Real Data Monitoring"] if has_real_data() else []
 tabs += ["Approval Queue", "Audit Log"] if has_real_data() else []
 tabs += ["Real Data Evaluation"] if has_real_data() else []
@@ -299,14 +310,121 @@ tab_governance = _tab_map["Governance Queue"]
 tab_eval = _tab_map["Evaluation"]
 tab_chat = _tab_map["Copilot Chat"]
 
+# ---- Generic Upload (works on ANY media plan / DSP export layout) -----------
+with _tab_map["Generic Upload"]:
+    from specialists import column_mapping, generic_pipeline
+
+    st.caption(
+        "Upload any media plan + DSP export — any column names, any sheet, a "
+        "metadata header block, a totals footer, any currency/date format. "
+        "Columns are auto-mapped to our canonical schema (exact match, then "
+        "fuzzy, then Haiku for leftovers) with a confidence score; low-"
+        "confidence or missing-required fields must be confirmed before the "
+        "pipeline runs. A confirmed mapping is saved and reused automatically "
+        "next time this exact column layout shows up."
+    )
+
+    def _mapping_editor(file_type: str, ing: dict, state_key: str):
+        st.write(f"**Detected columns** ({ing['row_count']} data row(s), header row {ing['header_row']}"
+                 + (f", sheet '{ing['sheet_used']}'" if ing.get("sheet_used") else "") + "):")
+        st.code(", ".join(ing["columns"]))
+        if ing["from_saved_profile"]:
+            st.success("Matched a previously-confirmed mapping profile for this exact column set — no confirmation needed.")
+
+        edited = []
+        for m in ing["mapping"]:
+            cols = st.columns([2, 3, 2, 2])
+            cols[0].markdown(f"**{m['canonical_field']}**" + (" *(required)*" if m["required"] else ""))
+            options = ["(none)"] + ing["columns"]
+            default_val = m["matched_column"] if m["matched_column"] in ing["columns"] else "(none)"
+            chosen = cols[1].selectbox(
+                "Source column", options, index=options.index(default_val),
+                key=f"{state_key}-{m['canonical_field']}", label_visibility="collapsed",
+            )
+            cols[2].caption(f"{m['method']}, conf. {m['confidence']:.2f}")
+            flagged = m["needs_confirmation"] and not ing["from_saved_profile"]
+            cols[3].markdown("⚠️ needs confirmation" if flagged else "✅")
+            edited.append({**m, "matched_column": None if chosen == "(none)" else chosen})
+        return edited
+
+    mp_upload = st.file_uploader("Media plan (any layout) — CSV or XLSX", key="generic_mp_upload")
+    dsp_upload = st.file_uploader("DSP export (any layout) — CSV or XLSX", key="generic_dsp_upload")
+
+    if mp_upload is not None and st.session_state.get("generic_mp_filename") != mp_upload.name:
+        try:
+            st.session_state["generic_mp_ing"] = generic_pipeline.ingest_and_map(
+                mp_upload.getvalue(), mp_upload.name, "media_plan")
+            st.session_state["generic_mp_filename"] = mp_upload.name
+        except Exception as e:
+            st.error(f"Could not read media plan: {e}")
+            _record_data_health(mp_upload.name, [{"issue": "generic_ingest_failed", "detail": str(e)}])
+
+    if dsp_upload is not None and st.session_state.get("generic_dsp_filename") != dsp_upload.name:
+        try:
+            st.session_state["generic_dsp_ing"] = generic_pipeline.ingest_and_map(
+                dsp_upload.getvalue(), dsp_upload.name, "dsp_export")
+            st.session_state["generic_dsp_filename"] = dsp_upload.name
+        except Exception as e:
+            st.error(f"Could not read DSP export: {e}")
+            _record_data_health(dsp_upload.name, [{"issue": "generic_ingest_failed", "detail": str(e)}])
+
+    mp_ing = st.session_state.get("generic_mp_ing")
+    dsp_ing = st.session_state.get("generic_dsp_ing")
+
+    mp_mapping = dsp_mapping = None
+    if mp_ing:
+        st.subheader("Media plan column mapping")
+        mp_mapping = _mapping_editor("media_plan", mp_ing, "mp")
+    if dsp_ing:
+        st.subheader("DSP export column mapping")
+        dsp_mapping = _mapping_editor("dsp_export", dsp_ing, "dsp")
+
+    if mp_mapping and dsp_mapping:
+        mp_missing_required = [m["canonical_field"] for m in mp_mapping if m["required"] and not m["matched_column"]]
+        dsp_missing_required = [m["canonical_field"] for m in dsp_mapping if m["required"] and not m["matched_column"]]
+        if mp_missing_required or dsp_missing_required:
+            st.error(f"Missing required field mapping — media plan: {mp_missing_required or 'none'}, "
+                     f"DSP export: {dsp_missing_required or 'none'}. Pick a source column above before confirming.")
+        else:
+            confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
+                                          key="generic_confirmed_by", value="workshop user")
+            if st.button("✅ Confirm mapping and run pipeline", type="primary", disabled=not confirmed_by.strip()):
+                with st.spinner("Confirming mapping, matching lines, running QA/pacing/monitoring..."):
+                    run_id = generic_pipeline.new_run_id("generic")
+                    generic_pipeline.create_run(run_id, "generic", mp_ing["filename"], dsp_ing["filename"])
+                    generic_pipeline.confirm_mapping(run_id, "media_plan", mp_ing["columns"], mp_mapping, confirmed_by)
+                    generic_pipeline.confirm_mapping(run_id, "dsp_export", dsp_ing["columns"], dsp_mapping, confirmed_by)
+                    mp_mapped_df = column_mapping.apply_mapping(mp_ing["dataframe"], mp_mapping)
+                    dsp_mapped_df = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_mapping)
+                    result = generic_pipeline.run_generic_pipeline(run_id, mp_mapped_df, dsp_mapped_df)
+                    st.session_state["generic_run_result"] = result
+                    st.session_state["active_run_id"] = run_id
+                st.rerun()
+
+    if "generic_run_result" in st.session_state:
+        r = st.session_state["generic_run_result"]
+        st.success(
+            f"Run **{r['run_id']}** complete: {r['media_plan_lines']} MP line(s), {r['dsp_lines']} DSP line(s), "
+            f"{r['matched_lines']} matched; {r['qa_fails']} of {r['qa_findings']} QA checks failed; "
+            f"{r['pacing_lines']} line(s) paced; {r['monitoring_findings']} monitoring finding(s); "
+            f"{r['approval_queue']['newly_queued']} new item(s) queued for approval."
+        )
+        if r["warnings"]:
+            with st.expander(f"⚠️ {len(r['warnings'])} normalization warning(s)"):
+                st.dataframe(r["warnings"], use_container_width=True)
+        st.info(f"Switch \"Active run\" in the sidebar to **{r['run_id']}** to see it in the QA/Monitoring/"
+                "Approval Queue/Audit Log/Evaluation tabs (already selected).")
+
 # ---- Real Data QA (Phase 1) --------------------------------------------------
 if has_real_data():
     with _tab_map["Real Data QA"]:
+        _run_id = st.session_state.get("active_run_id", "provided-files")
+        st.caption(f"Showing run: **{_run_id}**")
         conn = get_conn()
         matches = conn.execute(
-            "SELECT * FROM provided_mp_dsp_match ORDER BY confidence DESC NULLS LAST"
+            "SELECT * FROM provided_mp_dsp_match WHERE run_id = ? ORDER BY confidence DESC NULLS LAST", [_run_id]
         ).fetchdf()
-        findings = conn.execute("SELECT * FROM provided_qa_findings").fetchdf()
+        findings = conn.execute("SELECT * FROM provided_qa_findings WHERE run_id = ?", [_run_id]).fetchdf()
         conn.close()
 
         purchased = matches[matches["planned_budget"] > 0]
@@ -440,16 +558,20 @@ if has_real_data():
                 synthetic_monitoring.run_monitoring()
             st.rerun()
 
+        _run_id = st.session_state.get("active_run_id", "provided-files")
+        st.caption(f"Showing run: **{_run_id}**")
         if not has_real_monitoring():
             st.info("Click \"Run pacing + anomaly detection\" to compute this.")
         else:
             import json as _json
 
             conn = get_conn()
-            pacing = conn.execute("SELECT * FROM pacing_results").fetchdf()
-            daily = conn.execute("SELECT * FROM synthetic_daily_history ORDER BY io_id, day_index").fetchdf()
-            answer_key = conn.execute("SELECT * FROM synthetic_answer_key").fetchdf()
-            findings = conn.execute("SELECT * FROM monitoring_findings").fetchdf()
+            pacing = conn.execute("SELECT * FROM pacing_results WHERE run_id = ?", [_run_id]).fetchdf()
+            daily = conn.execute(
+                "SELECT * FROM synthetic_daily_history WHERE run_id = ? ORDER BY io_id, day_index", [_run_id]
+            ).fetchdf()
+            answer_key = conn.execute("SELECT * FROM synthetic_answer_key WHERE run_id = ?", [_run_id]).fetchdf()
+            findings = conn.execute("SELECT * FROM monitoring_findings WHERE run_id = ?", [_run_id]).fetchdf()
             conn.close()
 
             # Every (io_id, date) flagged by ANY finding — used both to mark chart
@@ -585,8 +707,10 @@ if has_real_data():
             "to apply\"; nothing is pushed to the live DSP. Every decision "
             "requires a reason and is written to the DynamoDB audit log."
         )
+        _run_id = st.session_state.get("active_run_id", "provided-files")
+        st.caption(f"Showing run: **{_run_id}**")
         try:
-            queue = real_governance.list_queue()
+            queue = real_governance.list_queue(run_id=_run_id)
         except Exception as e:
             queue = None
             st.error(f"Could not reach the DynamoDB approval queue: {e}")
@@ -649,8 +773,10 @@ if has_real_data():
             "DynamoDB (timestamp, actor, source file, finding, evidence, "
             "proposed action, decision, reason) — filterable and exportable."
         )
+        _run_id = st.session_state.get("active_run_id", "provided-files")
+        st.caption(f"Showing run: **{_run_id}**")
         try:
-            log = real_governance.list_audit_log()
+            log = real_governance.list_audit_log(run_id=_run_id)
         except Exception as e:
             log = None
             st.error(f"Could not reach the DynamoDB audit log: {e}")
@@ -673,12 +799,14 @@ if has_real_data():
 # ---- Real Data Evaluation (Step 6.2) -----------------------------------------
 if has_real_data():
     with _tab_map["Real Data Evaluation"]:
+        _run_id = st.session_state.get("active_run_id", "provided-files")
+        st.caption(f"Showing run: **{_run_id}**")
         st.subheader("🎯 Anomaly detection vs. answer key")
         st.caption("Evaluated on synthetic labelled data — the daily delivery history "
                    "anomaly_detect runs against is generated, with known anomalies planted "
                    "and saved to an answer key before detection runs.")
         try:
-            anomaly_eval = evaluation_real.evaluate_anomalies_against_answer_key()
+            anomaly_eval = evaluation_real.evaluate_anomalies_against_answer_key(run_id=_run_id)
         except Exception as e:
             anomaly_eval = None
             st.error(f"Could not evaluate anomaly detection: {e}")
@@ -713,7 +841,7 @@ if has_real_data():
             "category mapping, not a scored evaluation (no precision/recall for QA)."
         )
         try:
-            qa_eval = evaluation_real.evaluate_qa_against_categories()
+            qa_eval = evaluation_real.evaluate_qa_against_categories(run_id=_run_id)
         except Exception as e:
             qa_eval = None
             st.error(f"Could not evaluate QA fails: {e}")

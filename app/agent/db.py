@@ -76,7 +76,8 @@ def init_schema():
             planned_budget DOUBLE,
             io_id VARCHAR,
             confidence DOUBLE,
-            method VARCHAR
+            method VARCHAR,
+            run_id VARCHAR DEFAULT 'provided-files'
         )
     """)
     conn.execute("""
@@ -94,7 +95,8 @@ def init_schema():
             unlocked_by VARCHAR,
             mp_row_id VARCHAR,
             io_id VARCHAR,
-            match_confidence DOUBLE
+            match_confidence DOUBLE,
+            run_id VARCHAR DEFAULT 'provided-files'
         )
     """)
     conn.execute("""
@@ -112,7 +114,8 @@ def init_schema():
             evidence VARCHAR,
             source VARCHAR,
             formula VARCHAR,
-            thresholds VARCHAR
+            thresholds VARCHAR,
+            run_id VARCHAR DEFAULT 'provided-files'
         )
     """)
     conn.execute("""
@@ -127,7 +130,8 @@ def init_schema():
             conversions DOUBLE,
             ctr DOUBLE,
             cpa DOUBLE,
-            is_synthetic BOOLEAN
+            is_synthetic BOOLEAN,
+            run_id VARCHAR DEFAULT 'provided-files'
         )
     """)
     conn.execute("""
@@ -136,7 +140,8 @@ def init_schema():
             day_index INTEGER,
             date DATE,
             anomaly_type VARCHAR,
-            description VARCHAR
+            description VARCHAR,
+            run_id VARCHAR DEFAULT 'provided-files'
         )
     """)
     conn.execute("""
@@ -151,9 +156,37 @@ def init_schema():
             detector VARCHAR,
             evidence_days VARCHAR,
             likely_cause VARCHAR,
-            recommended_action VARCHAR
+            recommended_action VARCHAR,
+            run_id VARCHAR DEFAULT 'provided-files'
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS runs (
+            run_id VARCHAR PRIMARY KEY,
+            created_at TIMESTAMP DEFAULT current_timestamp,
+            file_type VARCHAR,
+            mp_filename VARCHAR,
+            dsp_filename VARCHAR,
+            status VARCHAR DEFAULT 'created'
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS mapping_profiles (
+            fingerprint VARCHAR,
+            file_type VARCHAR,
+            mapping_json VARCHAR,
+            confirmed_at TIMESTAMP DEFAULT current_timestamp,
+            confirmed_by VARCHAR,
+            PRIMARY KEY (fingerprint, file_type)
+        )
+    """)
+    # Migration for pre-existing local DBs created before run_id was added.
+    for _table in ["provided_mp_dsp_match", "provided_qa_findings", "pacing_results",
+                    "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings"]:
+        try:
+            conn.execute(f"ALTER TABLE {_table} ADD COLUMN run_id VARCHAR DEFAULT 'provided-files'")
+        except Exception:
+            pass  # column already exists
     conn.execute("""
         CREATE SEQUENCE IF NOT EXISTS findings_seq START 1
     """)
@@ -189,7 +222,8 @@ def reset_schema():
     conn = get_conn()
     for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue",
               "qa_checklist", "pacing_rules", "provided_mp_dsp_match", "provided_qa_findings",
-              "pacing_results", "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings"]:
+              "pacing_results", "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings",
+              "runs", "mapping_profiles"]:
         conn.execute(f"DROP TABLE IF EXISTS {t}")
     conn.execute("DROP SEQUENCE IF EXISTS findings_seq")
     conn.execute("DROP SEQUENCE IF EXISTS queue_seq")

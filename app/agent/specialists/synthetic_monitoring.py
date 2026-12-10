@@ -301,22 +301,32 @@ def recommend_action(finding: dict) -> dict:
         return {"likely_cause": fallback_cause, "recommended_action": fallback_action, "generated_by": "fallback template (model call failed)"}
 
 
-def run_monitoring() -> dict:
+def run_monitoring(run_id: str = "provided-files", matches: list[dict] | None = None,
+                    io_df: pd.DataFrame | None = None, mp_df: pd.DataFrame | None = None) -> dict:
     """Phase 2 entry point: reuse Phase 1's matches, generate the SYNTHETIC
     30-day history with planted anomalies, detect + group findings, get a
     recommendation per finding, and persist everything. No approval wiring.
+
+    matches/io_df/mp_df let callers outside the real-provided-files path
+    (the generic pipeline) pass their own canonical match/DSP/MP data instead
+    of re-reading provided_data's hardcoded real files.
     """
     from db import get_conn, init_schema
     from specialists import provided_data
 
     init_schema()
-    conn = get_conn()
-    matches = conn.execute("SELECT * FROM provided_mp_dsp_match").fetchdf().to_dict("records")
-    conn.close()
+    if matches is None:
+        conn = get_conn()
+        matches = conn.execute(
+            "SELECT * FROM provided_mp_dsp_match WHERE run_id = ?", [run_id]
+        ).fetchdf().to_dict("records")
+        conn.close()
+    if io_df is None or mp_df is None:
+        dsp = provided_data.load_dsp_export()
+        io_df = io_df if io_df is not None else dsp["io"]
+        mp_df = mp_df if mp_df is not None else provided_data.load_media_plan()
 
-    dsp = provided_data.load_dsp_export()
-    mp_df = provided_data.load_media_plan()
-    daily_df, answer_key_df = generate_synthetic_daily_history(matches, dsp["io"], mp_df)
+    daily_df, answer_key_df = generate_synthetic_daily_history(matches, io_df, mp_df)
     findings = detect_anomalies(daily_df)
     for f in findings:
         rec = recommend_action(f)
@@ -325,27 +335,27 @@ def run_monitoring() -> dict:
     evaluation = evaluate_detection(findings, answer_key_df)
 
     conn = get_conn()
-    conn.execute("DELETE FROM synthetic_daily_history")
-    conn.execute("DELETE FROM synthetic_answer_key")
-    conn.execute("DELETE FROM monitoring_findings")
+    conn.execute("DELETE FROM synthetic_daily_history WHERE run_id = ?", [run_id])
+    conn.execute("DELETE FROM synthetic_answer_key WHERE run_id = ?", [run_id])
+    conn.execute("DELETE FROM monitoring_findings WHERE run_id = ?", [run_id])
     for _, r in daily_df.iterrows():
         conn.execute(
-            "INSERT INTO synthetic_daily_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO synthetic_daily_history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [r["io_id"], r["mp_row_id"], int(r["day_index"]), r["date"], r["spend"], r["impressions"],
-             r["clicks"], r["conversions"], r["ctr"], r["cpa"], bool(r["is_synthetic"])],
+             r["clicks"], r["conversions"], r["ctr"], r["cpa"], bool(r["is_synthetic"]), run_id],
         )
     for _, r in answer_key_df.iterrows():
         conn.execute(
-            "INSERT INTO synthetic_answer_key VALUES (?, ?, ?, ?, ?)",
-            [r["io_id"], int(r["day_index"]), r["date"], r["anomaly_type"], r["description"]],
+            "INSERT INTO synthetic_answer_key VALUES (?, ?, ?, ?, ?, ?)",
+            [r["io_id"], int(r["day_index"]), r["date"], r["anomaly_type"], r["description"], run_id],
         )
     import json as _json
     for f in findings:
         conn.execute(
-            "INSERT INTO monitoring_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO monitoring_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [f["io_id"], f["mp_row_id"], f["anomaly_type"], f["description"], f["first_seen"], f["last_seen"],
              f["count"], f["detector"], _json.dumps(f["evidence_days"], default=str),
-             f["likely_cause"], f["recommended_action"]],
+             f["likely_cause"], f["recommended_action"], run_id],
         )
     conn.close()
 

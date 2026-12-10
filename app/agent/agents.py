@@ -263,6 +263,15 @@ def log_decision(queue_id: str, approve: bool, reason: str) -> dict:
 
 
 @tool
+def list_pipeline_runs() -> list:
+    """List every ingestion run recorded so far — the original real-client-
+    files run plus every generic (any-layout) upload run — with its file
+    names and status. Use this when asked what data/runs are loaded, or to
+    find a run_id to reference when answering a run-scoped question."""
+    return real_governance.list_runs()
+
+
+@tool
 def run_full_review() -> dict:
     """Run both workflows end to end for the real client files — QA ingest
     and match, pacing, synthetic anomaly detection — and fill the approval
@@ -380,6 +389,7 @@ SPECIALIST_TOOLS = [
     submit_for_approval,
     log_decision,
     run_full_review,
+    list_pipeline_runs,
     chat_lookup,
     chat_reasoning,
     evaluate_anomalies_vs_answer_key,

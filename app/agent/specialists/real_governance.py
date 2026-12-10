@@ -77,7 +77,7 @@ def _audit_table():
 
 
 def _log_audit(actor: str, source_file: str, finding_id: str, evidence: str,
-               proposed_action: str, decision: str, reason: str = "") -> None:
+               proposed_action: str, decision: str, reason: str = "", run_id: str = "provided-files") -> None:
     _audit_table().put_item(Item={
         "audit_id": str(uuid.uuid4()),
         "timestamp": _now(),
@@ -88,7 +88,17 @@ def _log_audit(actor: str, source_file: str, finding_id: str, evidence: str,
         "proposed_action": proposed_action,
         "decision": decision,
         "reason": reason,
+        "run_id": run_id,
     })
+
+
+def log_mapping_confirmation(actor: str, run_id: str, file_type: str, columns: list,
+                              proposed_action: str) -> None:
+    """Public wrapper so the generic pipeline can log a human's column-mapping
+    confirmation without reaching into this module's private _log_audit."""
+    _log_audit(actor, f"run:{run_id}:{file_type}", f"mapping::{file_type}::{run_id}",
+               f"columns: {columns}", proposed_action, "mapping_confirmed",
+               "Human confirmed column mapping before pipeline ran.", run_id=run_id)
 
 
 def assess_risk_tier(source: str, identifier, text: str, pct_change: float | None = None) -> tuple[str, str]:
@@ -111,12 +121,14 @@ def assess_risk_tier(source: str, identifier, text: str, pct_change: float | Non
     return "Standard", "Standard configuration/targeting fix — needs one approver."
 
 
-def build_qa_proposals() -> list[dict]:
+def build_qa_proposals(run_id: str = "provided-files") -> list[dict]:
     """One proposal per QA fail (Workflow 1), from provided_qa_findings."""
     from db import get_conn
 
     conn = get_conn()
-    fails = conn.execute("SELECT * FROM provided_qa_findings WHERE status = 'fail'").fetchdf()
+    fails = conn.execute(
+        "SELECT * FROM provided_qa_findings WHERE status = 'fail' AND run_id = ?", [run_id]
+    ).fetchdf()
     conn.close()
 
     proposals = []
@@ -124,6 +136,7 @@ def build_qa_proposals() -> list[dict]:
         risk_tier, risk_reason = assess_risk_tier("QA", int(row["rule_id"]), row["fix"])
         proposals.append({
             "queue_id": f"qa::{row['rule_id']}::{row['mp_row_id']}",
+            "run_id": run_id,
             "source": "QA",
             "line_item": f"MP {row['mp_row_id']}" + (f" / IO {row['io_id']}" if row["io_id"] else ""),
             "finding": f"Rule {row['rule_id']} ({row['level']}): {row['description']}",
@@ -138,7 +151,7 @@ def build_qa_proposals() -> list[dict]:
     return proposals
 
 
-def build_monitoring_proposals() -> list[dict]:
+def build_monitoring_proposals(run_id: str = "provided-files") -> list[dict]:
     """One proposal per grouped monitoring finding (Workflow 2), from
     monitoring_findings. For spend-affecting anomaly types, computes the %
     deviation from this line item's own clean (non-anomalous) baseline so the
@@ -146,8 +159,10 @@ def build_monitoring_proposals() -> list[dict]:
     from db import get_conn
 
     conn = get_conn()
-    findings = conn.execute("SELECT * FROM monitoring_findings").fetchdf()
-    daily = conn.execute("SELECT * FROM synthetic_daily_history ORDER BY io_id, day_index").fetchdf()
+    findings = conn.execute("SELECT * FROM monitoring_findings WHERE run_id = ?", [run_id]).fetchdf()
+    daily = conn.execute(
+        "SELECT * FROM synthetic_daily_history WHERE run_id = ? ORDER BY io_id, day_index", [run_id]
+    ).fetchdf()
     conn.close()
 
     anomaly_by_day = {}
@@ -168,8 +183,17 @@ def build_monitoring_proposals() -> list[dict]:
                 pct_change = (actual_spend - baseline_spend) / baseline_spend
 
         risk_tier, risk_reason = assess_risk_tier("Monitoring", f["anomaly_type"], f["recommended_action"], pct_change)
+        # io_id comes straight from the DSP file, so it isn't run-scoped the
+        # way generic_pipeline's mp_row_id is (f"{run_id}-row{n}") — prefix
+        # with run_id for any non-default run so two runs that happen to
+        # reuse the same DSP io_id (e.g. a demo re-run) never collide on the
+        # same queue_id. The default "provided-files" run keeps the original,
+        # unprefixed id so existing queue/audit entries stay addressable.
+        mon_queue_id = (f"mon::{f['anomaly_type']}::{f['io_id']}" if run_id == "provided-files"
+                        else f"{run_id}::mon::{f['anomaly_type']}::{f['io_id']}")
         proposals.append({
-            "queue_id": f"mon::{f['anomaly_type']}::{f['io_id']}",
+            "queue_id": mon_queue_id,
+            "run_id": run_id,
             "source": "Monitoring",
             "line_item": f"IO {f['io_id']}",
             "finding": f"{f['anomaly_type'].replace('_', ' ').title()} — {f['description']} (SYNTHETIC data)",
@@ -197,14 +221,14 @@ def submit_for_approval(proposal: dict, actor: str = "copilot") -> dict:
     item = {**proposal, "status": STATUS_PENDING, "reason": "", "created_at": _now(), "decided_at": None}
     table.put_item(Item=item)
     _log_audit(actor, "agentcore/data/provided/*", proposal["queue_id"], proposal["evidence"],
-               proposal["proposed_change"], "proposed")
+               proposal["proposed_change"], "proposed", run_id=proposal.get("run_id", "provided-files"))
     return {"status": "queued", "queue_id": proposal["queue_id"]}
 
 
-def submit_all_proposals(actor: str = "copilot") -> dict:
+def submit_all_proposals(actor: str = "copilot", run_id: str = "provided-files") -> dict:
     """Build and submit every current QA fail + monitoring finding as a
     proposal. Safe to call repeatedly — see submit_for_approval."""
-    proposals = build_qa_proposals() + build_monitoring_proposals()
+    proposals = build_qa_proposals(run_id) + build_monitoring_proposals(run_id)
     results = [submit_for_approval(p, actor) for p in proposals]
     return {
         "status": "ok", "total": len(results),
@@ -213,10 +237,12 @@ def submit_all_proposals(actor: str = "copilot") -> dict:
     }
 
 
-def list_queue(status: str | None = None) -> list[dict]:
+def list_queue(status: str | None = None, run_id: str | None = None) -> list[dict]:
     items = _approval_table().scan().get("Items", [])
     if status:
         items = [i for i in items if i["status"] == status]
+    if run_id:
+        items = [i for i in items if i.get("run_id", "provided-files") == run_id]
     return sorted(items, key=lambda i: i["created_at"], reverse=True)
 
 
@@ -240,25 +266,43 @@ def decide(queue_id: str, approve: bool, reason: str, actor: str = "human review
         ExpressionAttributeValues={":s": new_status, ":r": reason, ":d": _now(), ":a": actor},
     )
     _log_audit(actor, "agentcore/data/provided/*", queue_id, item.get("evidence", ""),
-               item.get("proposed_change", ""), new_status, reason)
+               item.get("proposed_change", ""), new_status, reason, run_id=item.get("run_id", "provided-files"))
     return {"status": "ok", "queue_id": queue_id, "new_status": new_status}
 
 
-def list_audit_log() -> list[dict]:
+def list_audit_log(run_id: str | None = None) -> list[dict]:
     items = _audit_table().scan().get("Items", [])
+    if run_id:
+        items = [i for i in items if i.get("run_id", "provided-files") == run_id]
     return sorted(items, key=lambda i: i["timestamp"], reverse=True)
 
 
-def run_full_review() -> dict:
+def list_runs() -> list[dict]:
+    """All runs recorded in DuckDB's runs table (both the original real-files
+    ingestion and every generic-pipeline run), newest first."""
+    from db import get_conn, init_schema
+
+    init_schema()
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchdf().to_dict("records")
+    conn.close()
+    if not any(r["run_id"] == "provided-files" for r in rows):
+        rows.insert(0, {"run_id": "provided-files", "created_at": None, "file_type": "real client files",
+                         "mp_filename": "agentcore/data/provided/*", "dsp_filename": "agentcore/data/provided/*",
+                         "status": "legacy"})
+    return rows
+
+
+def run_full_review(run_id: str = "provided-files") -> dict:
     """Entry point for the 'Run full review' button / agent tool: runs both
     workflows end to end (QA ingest + match, pacing, synthetic anomaly
     detection) and fills the approval queue from the results."""
     from specialists import pacing_engine, provided_data, synthetic_monitoring
 
-    qa_result = provided_data.ingest_provided_files()
-    pacing_result = pacing_engine.run_pacing_check()
-    monitoring_result = synthetic_monitoring.run_monitoring()
-    queue_result = submit_all_proposals(actor="copilot (run full review)")
+    qa_result = provided_data.ingest_provided_files(run_id=run_id)
+    pacing_result = pacing_engine.run_pacing_check(run_id=run_id)
+    monitoring_result = synthetic_monitoring.run_monitoring(run_id=run_id)
+    queue_result = submit_all_proposals(actor="copilot (run full review)", run_id=run_id)
 
     return {
         "status": "ok",
