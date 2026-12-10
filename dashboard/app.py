@@ -300,166 +300,15 @@ with _tab_map[TAB_UPLOAD]:
             "📊 Evaluation (precision/recall vs. a planted answer key)."
         )
 
-    st.subheader("▶️ Run the real client files end to end")
+    st.subheader("▶️ Upload files, or use the bundled real client files")
     st.caption(
-        "Ingests the real media plan, DSP export, and QA checklist already on disk, runs "
-        "both workflows, and fills the approval queue — the single primary action for this demo."
+        "Four files, each optional — anything left blank falls back to the bundled real "
+        "client copy. Known real-client layouts (media brief, DV360 SDF export, QA Check "
+        "List workbook, pacing doc) are auto-detected with zero clicks; anything else gets "
+        "a column-mapping step to confirm before running."
     )
 
     EXCEL_TYPES = ["csv", "xlsx", "xls", "xlsm"]
-
-    def _resolve_uploaded_doc(upload_key: str, label: str, parse_fn, bundled_sheet_name: str,
-                               result_key_name: str, bundled_caption: str):
-        """Shared flow for the QA checklist / pacing sheet uploaders: parse
-        via the same bundled-file parser, auto-detecting the sheet; show a
-        picker if ambiguous; fall back to the bundled copy on no-upload or
-        a structural mismatch. Returns (resolved_result_dict_or_None,
-        using_bundled: bool)."""
-        uploaded = st.file_uploader(label, type=EXCEL_TYPES, key=upload_key)
-        if uploaded is None:
-            st.caption(f"ℹ️ Using bundled {bundled_caption}.")
-            return None, True
-
-        file_bytes = uploaded.getvalue()
-        result = _run_safely(parse_fn, file_bytes, uploaded.name, friendly=f"Could not read {label}.")
-        if result is None:
-            st.caption(f"ℹ️ Using bundled {bundled_caption}.")
-            return None, True
-
-        if result["status"] == "ambiguous":
-            options = [c[0] for c in result["candidates"]] or result["sheets_available"]
-            picked = st.selectbox(
-                f"Multiple sheets in '{uploaded.name}' could be the {bundled_caption} — which one?",
-                options, key=f"{upload_key}-sheet-pick",
-            )
-            result = _run_safely(parse_fn, file_bytes, uploaded.name, sheet_name=picked,
-                                  friendly=f"Could not read {label}.")
-            if result is None or result["status"] != "ok":
-                st.error(f"Sheet '{picked}' doesn't look like a {bundled_caption} either — using the bundled copy.")
-                return None, True
-
-        if result["status"] == "mismatch" or result["status"] == "error":
-            st.error(f"{result['error']} Using the bundled {bundled_caption} instead.")
-            return None, True
-
-        st.success(f"✅ Using '{uploaded.name}' (sheet '{result['sheet_used']}') for the {bundled_caption}.")
-        return result, False
-
-    with st.expander("Use an uploaded QA checklist / pacing sheet instead of the bundled copies", expanded=False):
-        from specialists import pacing_engine as _pacing_engine
-
-        checklist_result, checklist_using_bundled = _resolve_uploaded_doc(
-            "real_checklist_upload", "QA checklist (Excel) — CSV, XLSX, XLS, or XLSM",
-            provided_data.parse_qa_checklist_bytes, "QA Check List", "checklist", "checklist",
-        )
-        if checklist_result is not None:
-            st.caption(f"{len(checklist_result['rules'])} row(s) parsed (shown for traceability — rule "
-                       "evaluation always uses the agreed 48-rule checklist, never free text from a file).")
-            st.dataframe(pd.DataFrame(checklist_result["rules"]), hide_index=True, height=180)
-
-        pacing_result_upload, pacing_using_bundled = _resolve_uploaded_doc(
-            "real_pacing_upload", "Pacing sheet (Excel) — CSV, XLSX, XLS, or XLSM",
-            _pacing_engine.parse_pacing_doc_bytes, "Sweden", "pacing sheet", "pacing sheet",
-        )
-        st.session_state["real_pacing_spend_by_io"] = (
-            None if pacing_using_bundled else pacing_result_upload["spend_by_io"]
-        )
-        if pacing_result_upload is not None:
-            st.caption(f"{len(pacing_result_upload['spend_by_io'])} IO(s) with spend parsed from "
-                       f"'{pacing_result_upload['sheet_used']}' — will be used instead of the bundled pacing "
-                       "sheet when you click \"Run full review\" below.")
-
-    if st.button("▶️ Run full review", type="primary"):
-        summary = {}
-        with st.status("Running full review...", expanded=True) as status:
-            st.write("**Step 1/4 — Ingest & match:** media plan ↔ DSP insertion orders, run the agreed QA checklist...")
-            qa_result = _run_safely(provided_data.ingest_provided_files, friendly="Could not ingest the provided files.")
-            if qa_result is None:
-                status.update(label="Full review failed at step 1 (ingest & match)", state="error")
-            else:
-                summary["qa"] = qa_result
-                st.write(f"✅ {qa_result['media_plan_lines_purchased']} of {qa_result['media_plan_lines']} lines purchased, "
-                         f"matched against {qa_result['dsp_insertion_orders']} DSP insertion order(s); "
-                         f"{qa_result['findings_by_status'].get('fail', 0)} fail(s).")
-
-                st.write("**Step 2/4 — Pacing check:** applying the agreed pacing doc's formula/thresholds...")
-                from specialists import pacing_engine, synthetic_monitoring
-                pacing_result = _run_safely(
-                    pacing_engine.run_pacing_check,
-                    spend_by_io=st.session_state.get("real_pacing_spend_by_io"),
-                    friendly="Could not run the pacing check.",
-                )
-                if pacing_result is None:
-                    status.update(label="Full review failed at step 2 (pacing)", state="error")
-                else:
-                    summary["pacing"] = pacing_result
-                    st.write(f"✅ {len(pacing_result.get('pacing', []))} line(s) paced.")
-
-                    st.write("**Step 3/4 — Anomaly detection (SYNTHETIC):** generating daily history and scanning for anomalies...")
-                    monitoring_result = _run_safely(synthetic_monitoring.run_monitoring,
-                                                     friendly="Could not run anomaly detection.")
-                    if monitoring_result is None:
-                        status.update(label="Full review failed at step 3 (anomaly detection)", state="error")
-                    else:
-                        summary["monitoring"] = monitoring_result
-                        st.write(f"✅ {len(monitoring_result['findings'])} grouped finding(s), "
-                                 f"{monitoring_result['evaluation']['caught']}/{monitoring_result['evaluation']['planted']} "
-                                 "planted anomalies caught.")
-
-                        st.write("**Step 4/4 — Approval queue:** submitting every fail + finding as a proposal...")
-                        queue_result = _run_safely(real_governance.submit_all_proposals,
-                                                    actor="copilot (run full review)",
-                                                    friendly="Could not fill the approval queue.")
-                        if queue_result is None:
-                            status.update(label="Full review failed at step 4 (approval queue)", state="error")
-                        else:
-                            summary["approval_queue"] = queue_result
-                            st.write(f"✅ {queue_result['newly_queued']} newly queued, "
-                                     f"{queue_result['already_queued']} already queued.")
-                            status.update(label="Full review complete", state="complete")
-
-        st.session_state["last_execution_path"] = "local tools (direct, deterministic — no LLM needed to sequence fixed steps)"
-        if summary.get("approval_queue") is not None:
-            st.session_state["full_review_summary"] = summary
-            st.rerun()
-
-    if "full_review_summary" in st.session_state:
-        s = st.session_state["full_review_summary"]
-        st.success(
-            f"QA: {s['qa']['findings_by_status'].get('fail', 0)} fail(s) · "
-            f"Pacing: {len(s['pacing'].get('pacing', []))} line(s) · "
-            f"Monitoring: {len(s['monitoring']['findings'])} finding(s) · "
-            f"Queue: {s['approval_queue']['newly_queued']} newly queued, "
-            f"{s['approval_queue']['already_queued']} already queued."
-        )
-        st.info("See Pre-launch QA, Pacing & Monitoring, and Approval Queue for the full detail.")
-
-    with st.expander("Advanced: ingest & match only, without pacing/monitoring/queue"):
-        if st.button("Ingest & match only"):
-            with st.spinner("Matching media plan lines to DSP insertion orders..."):
-                result = _run_safely(provided_data.ingest_provided_files,
-                                      friendly="Could not ingest the provided files.")
-            if result is not None:
-                st.session_state["ingest_result"] = result
-                st.rerun()
-        if "ingest_result" in st.session_state:
-            r = st.session_state["ingest_result"]
-            st.success(
-                f"{r['media_plan_lines_purchased']} of {r['media_plan_lines']} media plan lines "
-                f"were actually purchased; matched against {r['dsp_insertion_orders']} DSP insertion order(s)."
-            )
-
-    st.divider()
-    st.subheader("Or: upload a new media plan + DSP export (any layout)")
-    st.caption(
-        "Any column names, any sheet, a metadata header block, a totals footer, any "
-        "currency/date format. Columns are auto-mapped to our canonical schema (exact "
-        "match, then fuzzy, then Haiku for leftovers) with a confidence score; low-"
-        "confidence or missing-required fields must be confirmed before the pipeline "
-        "runs. A confirmed mapping is saved and reused automatically next time this "
-        "exact column layout shows up."
-    )
-
     NONE_OPTION = "(none) - please choose"
 
     REQUIRED_FIELD_HELP = {
@@ -502,50 +351,114 @@ with _tab_map[TAB_UPLOAD]:
             edited.append({**m, "matched_column": None if chosen == NONE_OPTION else chosen})
         return edited
 
-    mp_upload = st.file_uploader("Media plan (any layout) — CSV, XLSX, XLS, or XLSM",
-                                  type=EXCEL_TYPES, key="generic_mp_upload")
-    dsp_upload = st.file_uploader("DSP export (any layout) — CSV, XLSX, XLS, or XLSM",
-                                   type=EXCEL_TYPES, key="generic_dsp_upload")
-    checklist_upload = st.file_uploader(
-        "QA checklist (optional) — CSV, columns: rule_id, field, compare_field, check_type, param, severity, description",
-        type="csv", key="generic_checklist_upload",
-    )
-    if checklist_upload is not None:
-        checklist_df = _run_safely(pd.read_csv, checklist_upload, friendly="Could not read the QA checklist CSV.")
-        st.session_state["generic_checklist_df"] = checklist_df
-    if checklist_upload is None:
-        st.session_state["generic_checklist_df"] = None
-    if st.session_state.get("generic_checklist_df") is not None:
-        st.success(f"✅ {len(st.session_state['generic_checklist_df'])} agreed rule(s) loaded from your checklist — "
-                   "these will be used instead of the Copilot-suggested check set.")
-    else:
-        st.caption("ℹ️ No QA checklist uploaded — a Copilot-suggested check set (budget/dates/status/currency/"
-                   "format/targeting) will be used instead.")
+    def _resolve_uploaded_doc(uploaded, upload_key: str, parse_fn, bundled_caption: str):
+        """Shared flow for the QA checklist / pacing sheet uploaders: parse
+        via the same bundled-file parser, auto-detecting the sheet; show a
+        picker if ambiguous; fall back to the bundled copy on no-upload or
+        a structural mismatch. Returns (resolved_result_dict_or_None,
+        using_bundled: bool)."""
+        if uploaded is None:
+            return None, True
 
-    if mp_upload is not None and st.session_state.get("generic_mp_filename") != mp_upload.name:
+        file_bytes = uploaded.getvalue()
+        result = _run_safely(parse_fn, file_bytes, uploaded.name, friendly=f"Could not read the {bundled_caption}.")
+        if result is None:
+            return None, True
+
+        if result["status"] == "ambiguous":
+            options = [c[0] for c in result["candidates"]] or result["sheets_available"]
+            picked = st.selectbox(
+                f"Multiple sheets in '{uploaded.name}' could be the {bundled_caption} — which one?",
+                options, key=f"{upload_key}-sheet-pick",
+            )
+            result = _run_safely(parse_fn, file_bytes, uploaded.name, sheet_name=picked,
+                                  friendly=f"Could not read the {bundled_caption}.")
+            if result is None or result["status"] != "ok":
+                st.error(f"Sheet '{picked}' doesn't look like a {bundled_caption} either — using the bundled copy.")
+                return None, True
+
+        if result["status"] in ("mismatch", "error"):
+            st.error(f"{result['error']} Using the bundled {bundled_caption} instead.")
+            return None, True
+
+        st.success(f"✅ Using '{uploaded.name}' (sheet '{result['sheet_used']}') for the {bundled_caption}.")
+        return result, False
+
+    up_col1, up_col2 = st.columns(2)
+    with up_col1:
+        mp_upload = st.file_uploader("1. Media plan", type=EXCEL_TYPES, key="generic_mp_upload")
+        checklist_upload = st.file_uploader("3. QA checklist", type=EXCEL_TYPES, key="real_checklist_upload")
+    with up_col2:
+        dsp_upload = st.file_uploader("2. DSP export", type=EXCEL_TYPES, key="generic_dsp_upload")
+        pacing_upload = st.file_uploader("4. Pacing sheet", type=EXCEL_TYPES, key="real_pacing_upload")
+
+    if mp_upload is not None:
+        mp_bytes_resolved, mp_filename_resolved, mp_using_bundled = mp_upload.getvalue(), mp_upload.name, False
+    else:
+        with open(os.path.join(provided_data.PROVIDED_DIR, provided_data.MEDIA_PLAN_FILE), "rb") as f:
+            mp_bytes_resolved = f.read()
+        mp_filename_resolved, mp_using_bundled = provided_data.MEDIA_PLAN_FILE, True
+
+    if dsp_upload is not None:
+        dsp_bytes_resolved, dsp_filename_resolved, dsp_using_bundled = dsp_upload.getvalue(), dsp_upload.name, False
+    else:
+        with open(os.path.join(provided_data.PROVIDED_DIR, provided_data.SDF_EXPORT_FILE), "rb") as f:
+            dsp_bytes_resolved = f.read()
+        dsp_filename_resolved, dsp_using_bundled = provided_data.SDF_EXPORT_FILE, True
+
+    from specialists import pacing_engine as _pacing_engine
+    checklist_result, checklist_using_bundled = _resolve_uploaded_doc(
+        checklist_upload, "real_checklist_upload", provided_data.parse_qa_checklist_bytes, "QA checklist")
+    pacing_result_upload, pacing_using_bundled = _resolve_uploaded_doc(
+        pacing_upload, "real_pacing_upload", _pacing_engine.parse_pacing_doc_bytes, "pacing sheet")
+    st.session_state["real_pacing_spend_by_io"] = (
+        None if pacing_using_bundled else pacing_result_upload["spend_by_io"]
+    )
+
+    _bundled_notes = []
+    if mp_using_bundled:
+        _bundled_notes.append("media plan")
+    if dsp_using_bundled:
+        _bundled_notes.append("DSP export")
+    if checklist_using_bundled:
+        _bundled_notes.append("QA checklist")
+    if pacing_using_bundled:
+        _bundled_notes.append("pacing sheet")
+    if _bundled_notes:
+        st.caption(f"ℹ️ Using the bundled {', '.join(_bundled_notes)} — nothing was uploaded for it above.")
+
+    if checklist_result is not None:
+        with st.expander(f"{len(checklist_result['rules'])} checklist row(s) parsed from your upload"):
+            st.caption("Shown for traceability only — rule evaluation always uses the agreed 48-rule "
+                       "checklist, never free text from a file.")
+            st.dataframe(pd.DataFrame(checklist_result["rules"]), hide_index=True, height=180)
+    if pacing_result_upload is not None:
+        st.caption(f"{len(pacing_result_upload['spend_by_io'])} IO(s) with spend parsed from your pacing "
+                   f"sheet upload (sheet '{pacing_result_upload['sheet_used']}') — used instead of the "
+                   "bundled pacing sheet below.")
+
+    if st.session_state.get("unified_mp_filename") != mp_filename_resolved:
         try:
-            mp_bytes = mp_upload.getvalue()
-            st.session_state["generic_mp_ing"] = generic_pipeline.ingest_and_map(
-                mp_bytes, mp_upload.name, "media_plan")
-            st.session_state["generic_mp_bytes"] = mp_bytes
-            st.session_state["generic_mp_filename"] = mp_upload.name
+            st.session_state["unified_mp_ing"] = generic_pipeline.ingest_and_map(
+                mp_bytes_resolved, mp_filename_resolved, "media_plan")
+            st.session_state["unified_mp_bytes"] = mp_bytes_resolved
+            st.session_state["unified_mp_filename"] = mp_filename_resolved
         except Exception as e:
             st.error(f"Could not read media plan: {e}")
-            _record_data_health(mp_upload.name, [{"issue": "generic_ingest_failed", "detail": str(e)}])
+            _record_data_health(mp_filename_resolved, [{"issue": "generic_ingest_failed", "detail": str(e)}])
 
-    if dsp_upload is not None and st.session_state.get("generic_dsp_filename") != dsp_upload.name:
+    if st.session_state.get("unified_dsp_filename") != dsp_filename_resolved:
         try:
-            dsp_bytes = dsp_upload.getvalue()
-            st.session_state["generic_dsp_ing"] = generic_pipeline.ingest_and_map(
-                dsp_bytes, dsp_upload.name, "dsp_export")
-            st.session_state["generic_dsp_bytes"] = dsp_bytes
-            st.session_state["generic_dsp_filename"] = dsp_upload.name
+            st.session_state["unified_dsp_ing"] = generic_pipeline.ingest_and_map(
+                dsp_bytes_resolved, dsp_filename_resolved, "dsp_export")
+            st.session_state["unified_dsp_bytes"] = dsp_bytes_resolved
+            st.session_state["unified_dsp_filename"] = dsp_filename_resolved
         except Exception as e:
             st.error(f"Could not read DSP export: {e}")
-            _record_data_health(dsp_upload.name, [{"issue": "generic_ingest_failed", "detail": str(e)}])
+            _record_data_health(dsp_filename_resolved, [{"issue": "generic_ingest_failed", "detail": str(e)}])
 
-    mp_ing = st.session_state.get("generic_mp_ing")
-    dsp_ing = st.session_state.get("generic_dsp_ing")
+    mp_ing = st.session_state.get("unified_mp_ing")
+    dsp_ing = st.session_state.get("unified_dsp_ing")
 
     mp_mapping = dsp_mapping = None
     mp_is_provided = bool(mp_ing and mp_ing.get("is_provided_media_plan"))
@@ -554,8 +467,8 @@ with _tab_map[TAB_UPLOAD]:
         st.markdown("**Media plan**")
         st.success(
             f"✅ Detected the real client media-brief template ({mp_ing['row_count']} line(s)) — routed to the "
-            "dedicated parser (header row and 'Total budget' read the same way as Run full review). No column "
-            "mapping needed, and a pre-fee column like 'Gross Budget' is never mistaken for it."
+            "dedicated parser (header row and 'Total budget' read the same way as the bundled file). No "
+            "column mapping needed, and a pre-fee column like 'Gross Budget' is never mistaken for it."
         )
     elif mp_ing:
         st.markdown("**Media plan column mapping**")
@@ -582,23 +495,31 @@ with _tab_map[TAB_UPLOAD]:
             m["canonical_field"] for m in dsp_mapping if m["required"] and not m["matched_column"]]
         if mp_missing_required or dsp_missing_required:
             st.error(f"Missing required field mapping — media plan: {mp_missing_required or 'none'}, "
-                     f"DSP export: {dsp_missing_required or 'none'}. Pick a source column above before confirming.")
+                     f"DSP export: {dsp_missing_required or 'none'}. Pick a source column above before running.")
         else:
             if mp_is_provided and dsp_is_sdf:
                 st.info("Both files matched the real client's exact layout — this run will use the same "
-                        "48-rule checklist, pacing, and monitoring as \"Run full review\", not the smaller "
+                        "48-rule checklist, pacing, and monitoring the bundled files use, not the smaller "
                         "generic check set.")
             elif mp_soft_provided:
                 st.info("The DSP export is the real client's DV360 SDF layout, and the media plan's core "
                         "fields (name/budget/dates) mapped with high confidence — this run will use the same "
-                        "48-rule checklist as \"Run full review\" (2 rules that need media-plan fields the "
-                        "generic schema doesn't carry will show as \"Can't check\").")
-            confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
-                                          key="generic_confirmed_by", value="workshop user")
-            if st.button("Confirm mapping and run pipeline", disabled=not confirmed_by.strip()):
-                def _confirm_and_run():
+                        "48-rule checklist (2 rules that need media-plan fields the generic schema doesn't "
+                        "carry will show as \"Can't check\").")
+
+            needs_confirmation = bool(mp_mapping) or bool(dsp_mapping)
+            if needs_confirmation:
+                confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
+                                              key="generic_confirmed_by", value="workshop user")
+            else:
+                confirmed_by = st.session_state.get("generic_confirmed_by") or "workshop user"
+
+            if st.button("▶️ Run QA & monitoring", type="primary",
+                         disabled=needs_confirmation and not confirmed_by.strip()):
+                def _run_pipeline():
                     run_id = generic_pipeline.new_run_id("generic")
                     generic_pipeline.create_run(run_id, "generic", mp_ing["filename"], dsp_ing["filename"])
+                    spend_override = st.session_state.get("real_pacing_spend_by_io")
 
                     if mp_is_provided and dsp_is_sdf:
                         from specialists import real_governance
@@ -606,11 +527,12 @@ with _tab_map[TAB_UPLOAD]:
                             confirmed_by, run_id, "media_plan + dsp_export",
                             mp_ing["columns"] + dsp_ing["columns"],
                             "Auto-detected both files as the real client's exact layout — parsed with the "
-                            "dedicated parsers, same 48-rule checklist as Run full review, no column "
+                            "dedicated parsers, same 48-rule checklist as the bundled files, no column "
                             "mapping required.",
                         )
                         result = generic_pipeline.run_provided_pair_pipeline(
-                            run_id, st.session_state["generic_mp_bytes"], st.session_state["generic_dsp_bytes"])
+                            run_id, st.session_state["unified_mp_bytes"], st.session_state["unified_dsp_bytes"],
+                            spend_by_io=spend_override)
                         return run_id, result
 
                     if mp_soft_provided:
@@ -620,12 +542,12 @@ with _tab_map[TAB_UPLOAD]:
                             confirmed_by, run_id, "dsp_export", dsp_ing["columns"],
                             "DSP export auto-detected as a DV360 SDF export; media plan columns were "
                             "remapped (not an exact template match) but core fields matched at high "
-                            "confidence — ran the same 48-rule checklist as Run full review.",
+                            "confidence — ran the same 48-rule checklist as the bundled files.",
                         )
                         mp_mapped_df = column_mapping.apply_mapping(mp_ing["dataframe"], mp_mapping)
                         mp_df_internal = generic_pipeline.canonical_mp_df_to_internal(mp_mapped_df, run_id)
                         result = generic_pipeline.run_provided_pair_pipeline_with_mp_df(
-                            run_id, mp_df_internal, st.session_state["generic_dsp_bytes"])
+                            run_id, mp_df_internal, st.session_state["unified_dsp_bytes"], spend_by_io=spend_override)
                         return run_id, result
 
                     if mp_is_provided:
@@ -651,30 +573,27 @@ with _tab_map[TAB_UPLOAD]:
                     else:
                         generic_pipeline.confirm_mapping(run_id, "dsp_export", dsp_ing["columns"], dsp_mapping, confirmed_by)
                         dsp_mapped_df = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_mapping)
-                    result = generic_pipeline.run_generic_pipeline(
-                        run_id, mp_mapped_df, dsp_mapped_df,
-                        checklist_df=st.session_state.get("generic_checklist_df"),
-                    )
+                    result = generic_pipeline.run_generic_pipeline(run_id, mp_mapped_df, dsp_mapped_df)
                     return run_id, result
 
-                with st.spinner("Confirming mapping, matching lines, running QA/pacing/monitoring..."):
-                    outcome = _run_safely(_confirm_and_run, friendly="Could not run the pipeline on this mapping.")
+                with st.spinner("Matching lines, running QA/pacing/monitoring, filling the approval queue..."):
+                    outcome = _run_safely(_run_pipeline, friendly="Could not run QA & monitoring on these files.")
                 if outcome is not None:
                     run_id, result = outcome
                     st.session_state["generic_run_result"] = result
                     st.session_state["active_run_id"] = run_id
                     st.session_state["last_execution_path"] = "local tools (direct, deterministic pipeline)"
                     st.rerun()
+    elif mp_ing is None or dsp_ing is None:
+        st.info("Reading the media plan and DSP export...")
 
     if "generic_run_result" in st.session_state:
         r = st.session_state["generic_run_result"]
         if r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE and r.get("rules_applied") == 48:
-            st.caption(f"✅ Used the real client's **{r['rules_applied']} agreed rule(s)** (same checklist as Run full review).")
-        elif r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE:
-            st.caption(f"✅ Used **{r['rules_applied']} agreed rule(s)** from the uploaded QA checklist.")
+            st.caption(f"✅ Used the real client's **{r['rules_applied']} agreed rule(s)**.")
         else:
-            st.caption(f"ℹ️ No QA checklist uploaded for this run — used **{r['rules_applied']} Copilot-"
-                       "suggested check(s)** (canonical fields) instead.")
+            st.caption(f"ℹ️ Used **{r['rules_applied']} Copilot-suggested check(s)** (canonical fields) — "
+                       "neither file matched a known real-client layout.")
         st.success(
             f"Run **{r['run_id']}** complete: {r['media_plan_lines']} MP line(s), {r['dsp_lines']} DSP line(s), "
             f"{r['matched_lines']} matched; {r['qa_fails']} of {r['qa_findings']} QA checks failed; "

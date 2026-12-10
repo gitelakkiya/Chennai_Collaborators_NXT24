@@ -103,7 +103,8 @@ def canonical_mp_df_to_internal(mp_mapped_df: pd.DataFrame, run_id: str) -> pd.D
     return internal_df
 
 
-def run_provided_pair_pipeline(run_id: str, mp_bytes: bytes, dsp_bytes: bytes) -> dict:
+def run_provided_pair_pipeline(run_id: str, mp_bytes: bytes, dsp_bytes: bytes,
+                                spend_by_io: dict | None = None) -> dict:
     """Entry point when BOTH the uploaded media plan and DSP export are
     auto-detected as the real client's exact file layout (see
     provided_data.looks_like_provided_media_plan / looks_like_dv360_sdf in
@@ -111,14 +112,18 @@ def run_provided_pair_pipeline(run_id: str, mp_bytes: bytes, dsp_bytes: bytes) -
     monitoring Run full review uses — not the generic check set — so
     uploading these two files through Upload & Mapping gives identical
     results to clicking "Run full review" on the bundled copies, instead of
-    a different (and much smaller) generic check set."""
+    a different (and much smaller) generic check set.
+
+    spend_by_io lets a caller substitute an uploaded pacing doc's spend
+    figures for the bundled pacing doc — None falls back to it."""
     from specialists import provided_data
 
     mp_df = provided_data.load_media_plan_from_bytes(mp_bytes)
-    return run_provided_pair_pipeline_with_mp_df(run_id, mp_df, dsp_bytes)
+    return run_provided_pair_pipeline_with_mp_df(run_id, mp_df, dsp_bytes, spend_by_io=spend_by_io)
 
 
-def run_provided_pair_pipeline_with_mp_df(run_id: str, mp_df: pd.DataFrame, dsp_bytes: bytes) -> dict:
+def run_provided_pair_pipeline_with_mp_df(run_id: str, mp_df: pd.DataFrame, dsp_bytes: bytes,
+                                           spend_by_io: dict | None = None) -> dict:
     """Same as run_provided_pair_pipeline, but for a caller that already
     has the internal-schema mp_df (e.g. canonical_mp_df_to_internal's
     output for a renamed-but-recognizable media plan, matched against a
@@ -130,7 +135,7 @@ def run_provided_pair_pipeline_with_mp_df(run_id: str, mp_df: pd.DataFrame, dsp_
     dsp = provided_data.load_dsp_export_from_bytes(dsp_bytes)
 
     qa_result = provided_data.ingest_provided_files(run_id=run_id, mp_df=mp_df, dsp=dsp)
-    pacing_result = pacing_engine.run_pacing_check(run_id=run_id, io_df=dsp["io"])
+    pacing_result = pacing_engine.run_pacing_check(run_id=run_id, io_df=dsp["io"], spend_by_io=spend_by_io)
     monitoring_result = synthetic_monitoring.run_monitoring(run_id=run_id, io_df=dsp["io"], mp_df=mp_df)
     queue_result = real_governance.submit_all_proposals(actor=f"generic pipeline ({run_id})", run_id=run_id)
     set_run_status(run_id, "complete")
