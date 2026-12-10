@@ -331,6 +331,16 @@ with _tab_map[TAB_UPLOAD]:
         "exact column layout shows up."
     )
 
+    NONE_OPTION = "(none) - please choose"
+
+    REQUIRED_FIELD_HELP = {
+        "io_id": "Map a column to io_id: the ID that links plan lines to DSP lines.",
+        "line_name": "Map a column to line_name: the line/insertion-order name.",
+        "budget": "Map a column to budget: the planned/booked budget amount.",
+        "start_date": "Map a column to start_date: the flight start date.",
+        "end_date": "Map a column to end_date: the flight end date.",
+    }
+
     def _mapping_editor(file_type: str, ing: dict, state_key: str):
         st.write(f"**Detected columns** ({ing['row_count']} data row(s), header row {ing['header_row']}"
                  + (f", sheet '{ing['sheet_used']}'" if ing.get("sheet_used") else "") + "):")
@@ -342,16 +352,25 @@ with _tab_map[TAB_UPLOAD]:
         for m in ing["mapping"]:
             cols = st.columns([2, 3, 2, 2])
             cols[0].markdown(f"**{m['canonical_field']}**" + (" *(required)*" if m["required"] else ""))
-            options = ["(none)"] + ing["columns"]
-            default_val = m["matched_column"] if m["matched_column"] in ing["columns"] else "(none)"
+            options = [NONE_OPTION] + ing["columns"]
+            default_val = m["matched_column"] if m["matched_column"] in ing["columns"] else NONE_OPTION
             chosen = cols[1].selectbox(
                 "Source column", options, index=options.index(default_val),
                 key=f"{state_key}-{m['canonical_field']}", label_visibility="collapsed",
             )
-            cols[2].caption(f"{m['method']}, conf. {m['confidence']:.2f}")
+            if m["matched_column"]:
+                cols[2].caption(f"{m['method']}, conf. {m['confidence']:.2f}")
+            elif m.get("suggested_column"):
+                cols[2].caption(f"Possible match: '{m['suggested_column']}' ({m['suggested_confidence']:.0%}) "
+                                 "— too uncertain to auto-select")
+            else:
+                cols[2].caption("no candidate found")
             flagged = m["needs_confirmation"] and not ing["from_saved_profile"]
             cols[3].markdown("⚠️ needs confirmation" if flagged else "✅")
-            edited.append({**m, "matched_column": None if chosen == "(none)" else chosen})
+            if flagged and m["required"] and chosen == NONE_OPTION:
+                cols[0].caption(REQUIRED_FIELD_HELP.get(m["canonical_field"],
+                                 f"Map a column to {m['canonical_field']}: this field is required."))
+            edited.append({**m, "matched_column": None if chosen == NONE_OPTION else chosen})
         return edited
 
     mp_upload = st.file_uploader("Media plan (any layout) — CSV or XLSX", key="generic_mp_upload")
@@ -374,8 +393,10 @@ with _tab_map[TAB_UPLOAD]:
 
     if mp_upload is not None and st.session_state.get("generic_mp_filename") != mp_upload.name:
         try:
+            mp_bytes = mp_upload.getvalue()
             st.session_state["generic_mp_ing"] = generic_pipeline.ingest_and_map(
-                mp_upload.getvalue(), mp_upload.name, "media_plan")
+                mp_bytes, mp_upload.name, "media_plan")
+            st.session_state["generic_mp_bytes"] = mp_bytes
             st.session_state["generic_mp_filename"] = mp_upload.name
         except Exception as e:
             st.error(f"Could not read media plan: {e}")
@@ -383,8 +404,10 @@ with _tab_map[TAB_UPLOAD]:
 
     if dsp_upload is not None and st.session_state.get("generic_dsp_filename") != dsp_upload.name:
         try:
+            dsp_bytes = dsp_upload.getvalue()
             st.session_state["generic_dsp_ing"] = generic_pipeline.ingest_and_map(
-                dsp_upload.getvalue(), dsp_upload.name, "dsp_export")
+                dsp_bytes, dsp_upload.name, "dsp_export")
+            st.session_state["generic_dsp_bytes"] = dsp_bytes
             st.session_state["generic_dsp_filename"] = dsp_upload.name
         except Exception as e:
             st.error(f"Could not read DSP export: {e}")
@@ -394,30 +417,88 @@ with _tab_map[TAB_UPLOAD]:
     dsp_ing = st.session_state.get("generic_dsp_ing")
 
     mp_mapping = dsp_mapping = None
-    if mp_ing:
+    mp_is_provided = bool(mp_ing and mp_ing.get("is_provided_media_plan"))
+    dsp_is_sdf = bool(dsp_ing and dsp_ing.get("is_dv360_sdf"))
+    if mp_ing and mp_is_provided:
+        st.markdown("**Media plan**")
+        st.success(
+            f"✅ Detected the real client media-brief template ({mp_ing['row_count']} line(s)) — routed to the "
+            "dedicated parser (header row and 'Total budget' read the same way as Run full review). No column "
+            "mapping needed, and a pre-fee column like 'Gross Budget' is never mistaken for it."
+        )
+    elif mp_ing:
         st.markdown("**Media plan column mapping**")
         mp_mapping = _mapping_editor("media_plan", mp_ing, "mp")
-    if dsp_ing:
+    if dsp_ing and dsp_is_sdf:
+        st.markdown("**DSP export**")
+        st.success(
+            f"✅ Detected a DV360 SDF export ({dsp_ing['row_count']} insertion order(s)) — routed to the "
+            "dedicated DV360 parser (Io Id, Budget Segments, flight dates read directly from the "
+            "InsertionOrders/LineItems sheets). No column mapping needed, and the real Io Id is never "
+            "confused with a Line Item Id."
+        )
+    elif dsp_ing:
         st.markdown("**DSP export column mapping**")
         dsp_mapping = _mapping_editor("dsp_export", dsp_ing, "dsp")
 
-    if mp_mapping and dsp_mapping:
-        mp_missing_required = [m["canonical_field"] for m in mp_mapping if m["required"] and not m["matched_column"]]
-        dsp_missing_required = [m["canonical_field"] for m in dsp_mapping if m["required"] and not m["matched_column"]]
+    mp_ready = mp_is_provided or bool(mp_mapping)
+    dsp_ready = dsp_is_sdf or bool(dsp_mapping)
+    if mp_ing and dsp_ing and mp_ready and dsp_ready:
+        mp_missing_required = [] if mp_is_provided else [
+            m["canonical_field"] for m in mp_mapping if m["required"] and not m["matched_column"]]
+        dsp_missing_required = [] if dsp_is_sdf else [
+            m["canonical_field"] for m in dsp_mapping if m["required"] and not m["matched_column"]]
         if mp_missing_required or dsp_missing_required:
             st.error(f"Missing required field mapping — media plan: {mp_missing_required or 'none'}, "
                      f"DSP export: {dsp_missing_required or 'none'}. Pick a source column above before confirming.")
         else:
+            if mp_is_provided and dsp_is_sdf:
+                st.info("Both files matched the real client's exact layout — this run will use the same "
+                        "48-rule checklist, pacing, and monitoring as \"Run full review\", not the smaller "
+                        "generic check set.")
             confirmed_by = st.text_input("Your name (recorded in the audit log as who confirmed this mapping)",
                                           key="generic_confirmed_by", value="workshop user")
             if st.button("Confirm mapping and run pipeline", disabled=not confirmed_by.strip()):
                 def _confirm_and_run():
                     run_id = generic_pipeline.new_run_id("generic")
                     generic_pipeline.create_run(run_id, "generic", mp_ing["filename"], dsp_ing["filename"])
-                    generic_pipeline.confirm_mapping(run_id, "media_plan", mp_ing["columns"], mp_mapping, confirmed_by)
-                    generic_pipeline.confirm_mapping(run_id, "dsp_export", dsp_ing["columns"], dsp_mapping, confirmed_by)
-                    mp_mapped_df = column_mapping.apply_mapping(mp_ing["dataframe"], mp_mapping)
-                    dsp_mapped_df = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_mapping)
+
+                    if mp_is_provided and dsp_is_sdf:
+                        from specialists import real_governance
+                        real_governance.log_mapping_confirmation(
+                            confirmed_by, run_id, "media_plan + dsp_export",
+                            mp_ing["columns"] + dsp_ing["columns"],
+                            "Auto-detected both files as the real client's exact layout — parsed with the "
+                            "dedicated parsers, same 48-rule checklist as Run full review, no column "
+                            "mapping required.",
+                        )
+                        result = generic_pipeline.run_provided_pair_pipeline(
+                            run_id, st.session_state["generic_mp_bytes"], st.session_state["generic_dsp_bytes"])
+                        return run_id, result
+
+                    if mp_is_provided:
+                        from specialists import real_governance
+                        real_governance.log_mapping_confirmation(
+                            confirmed_by, run_id, "media_plan", mp_ing["columns"],
+                            "Auto-detected as the real client's media-brief template — parsed with the "
+                            "dedicated parser, no column mapping required.",
+                        )
+                        mp_mapped_df = mp_ing["dataframe"]
+                    else:
+                        generic_pipeline.confirm_mapping(run_id, "media_plan", mp_ing["columns"], mp_mapping, confirmed_by)
+                        mp_mapped_df = column_mapping.apply_mapping(mp_ing["dataframe"], mp_mapping)
+
+                    if dsp_is_sdf:
+                        from specialists import real_governance
+                        real_governance.log_mapping_confirmation(
+                            confirmed_by, run_id, "dsp_export", dsp_ing["columns"],
+                            "Auto-detected as a DV360 SDF export — parsed with the dedicated SDF "
+                            "parser, no column mapping required.",
+                        )
+                        dsp_mapped_df = dsp_ing["dataframe"]
+                    else:
+                        generic_pipeline.confirm_mapping(run_id, "dsp_export", dsp_ing["columns"], dsp_mapping, confirmed_by)
+                        dsp_mapped_df = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_mapping)
                     result = generic_pipeline.run_generic_pipeline(
                         run_id, mp_mapped_df, dsp_mapped_df,
                         checklist_df=st.session_state.get("generic_checklist_df"),
@@ -435,7 +516,9 @@ with _tab_map[TAB_UPLOAD]:
 
     if "generic_run_result" in st.session_state:
         r = st.session_state["generic_run_result"]
-        if r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE:
+        if r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE and r.get("rules_applied") == 48:
+            st.caption(f"✅ Used the real client's **{r['rules_applied']} agreed rule(s)** (same checklist as Run full review).")
+        elif r["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE:
             st.caption(f"✅ Used **{r['rules_applied']} agreed rule(s)** from the uploaded QA checklist.")
         else:
             st.caption(f"ℹ️ No QA checklist uploaded for this run — used **{r['rules_applied']} Copilot-"

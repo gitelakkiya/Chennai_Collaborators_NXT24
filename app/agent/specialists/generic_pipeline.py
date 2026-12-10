@@ -60,13 +60,59 @@ def run_demo_second_plan() -> dict:
 
     mp_ing = ingest_and_map(mp_bytes, SECOND_PLAN_MP_FILE, "media_plan")
     dsp_ing = ingest_and_map(dsp_bytes, SECOND_PLAN_DSP_FILE, "dsp_export")
-    auto_confirmed = [m["canonical_field"] for m in mp_ing["mapping"] + dsp_ing["mapping"] if m["needs_confirmation"]]
+    auto_confirmed = [m["canonical_field"] for m in (mp_ing["mapping"] or []) + (dsp_ing["mapping"] or [])
+                       if m["needs_confirmation"]]
 
-    mp_mapped = column_mapping.apply_mapping(mp_ing["dataframe"], mp_ing["mapping"])
-    dsp_mapped = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_ing["mapping"])
+    mp_mapped = column_mapping.apply_mapping(mp_ing["dataframe"], mp_ing["mapping"]) if mp_ing["mapping"] else mp_ing["dataframe"]
+    dsp_mapped = column_mapping.apply_mapping(dsp_ing["dataframe"], dsp_ing["mapping"]) if dsp_ing["mapping"] else dsp_ing["dataframe"]
     result = run_generic_pipeline(run_id, mp_mapped, dsp_mapped)
     result["auto_confirmed_without_human_review"] = auto_confirmed
     return result
+
+
+def run_provided_pair_pipeline(run_id: str, mp_bytes: bytes, dsp_bytes: bytes) -> dict:
+    """Entry point when BOTH the uploaded media plan and DSP export are
+    auto-detected as the real client's exact file layout (see
+    provided_data.looks_like_provided_media_plan / looks_like_dv360_sdf in
+    ingest_and_map): runs the SAME dedicated 48-rule QA engine, pacing, and
+    monitoring Run full review uses — not the generic check set — so
+    uploading these two files through Upload & Mapping gives identical
+    results to clicking "Run full review" on the bundled copies, instead of
+    a different (and much smaller) generic check set."""
+    from db import get_conn, init_schema
+    from specialists import pacing_engine, provided_data, real_governance, synthetic_monitoring
+
+    init_schema()
+    mp_df = provided_data.load_media_plan_from_bytes(mp_bytes)
+    dsp = provided_data.load_dsp_export_from_bytes(dsp_bytes)
+
+    qa_result = provided_data.ingest_provided_files(run_id=run_id, mp_df=mp_df, dsp=dsp)
+    pacing_result = pacing_engine.run_pacing_check(run_id=run_id)
+    monitoring_result = synthetic_monitoring.run_monitoring(run_id=run_id)
+    queue_result = real_governance.submit_all_proposals(actor=f"generic pipeline ({run_id})", run_id=run_id)
+    set_run_status(run_id, "complete")
+
+    conn = get_conn()
+    matched_lines = conn.execute(
+        "SELECT COUNT(*) FROM provided_mp_dsp_match WHERE run_id = ? AND io_id IS NOT NULL", [run_id]
+    ).fetchone()[0]
+    conn.close()
+
+    return {
+        "status": "ok", "run_id": run_id,
+        "media_plan_lines": qa_result["media_plan_lines"],
+        "dsp_lines": qa_result["dsp_insertion_orders"],
+        "matched_lines": matched_lines,
+        "qa_findings": qa_result["findings_saved"],
+        "qa_fails": qa_result["findings_by_status"].get("fail", 0),
+        "pacing_lines": len(pacing_result["pacing"]),
+        "monitoring_findings": len(monitoring_result["findings"]),
+        "approval_queue": queue_result,
+        "warnings": [],
+        "rule_source": AGREED_RULE_SOURCE,
+        "rules_applied": len(provided_data.QA_CHECKLIST_RULES),
+    }
+
 
 GENERIC_QA_CHECKS = [
     {"rule_id": 101, "level": "LineItem", "description": "Does the DSP budget match the media plan budget?"},
@@ -182,9 +228,62 @@ def set_run_status(run_id: str, status: str) -> None:
 def ingest_and_map(file_bytes: bytes, filename: str, file_type: str) -> dict:
     """Load the file, auto-detect its header, and map its columns to the
     canonical schema — reusing a saved profile if this exact column set has
-    been confirmed before, so a recurring upload never re-asks."""
+    been confirmed before, so a recurring upload never re-asks.
+
+    A DSP export that structurally looks like a DV360 SDF export (see
+    provided_data.looks_like_dv360_sdf), or a media plan that structurally
+    looks like the real client's "Media brief" template (see
+    provided_data.looks_like_provided_media_plan), skips the generic column
+    mapper entirely and is routed to the matching dedicated parser instead
+    — the generic mapper has no way to know DV360's Insertion-Order-vs-
+    Line-Item ID distinction (a plain alias match for "line item id" would
+    otherwise claim the io_id slot ahead of the real 'Io Id' column), and
+    has no way to know "Gross Budget" is a pre-fee figure that shouldn't
+    shadow the real "Total budget" column."""
     loaded = generic_ingestion.load_uploaded_bytes(file_bytes, filename)
     df = loaded["dataframe"]
+
+    if file_type == "dsp_export":
+        from specialists import provided_data
+
+        if provided_data.looks_like_dv360_sdf(loaded["sheets_available"], loaded["columns"]):
+            canonical_df = provided_data.sdf_bytes_to_canonical_dsp_df(file_bytes)
+            return {
+                "dataframe": canonical_df,
+                "sheet_used": loaded["sheet_used"],
+                "sheets_available": loaded["sheets_available"],
+                "header_row": loaded["header_row"],
+                "columns": loaded["columns"],
+                "row_count": len(canonical_df),
+                "filename": filename,
+                "file_type": file_type,
+                "mapping": None,
+                "from_saved_profile": False,
+                "needs_confirmation": False,
+                "is_dv360_sdf": True,
+                "is_provided_media_plan": False,
+            }
+
+    if file_type == "media_plan":
+        from specialists import provided_data
+
+        if provided_data.looks_like_provided_media_plan(loaded["columns"]):
+            canonical_df = provided_data.media_plan_bytes_to_canonical_df(file_bytes)
+            return {
+                "dataframe": canonical_df,
+                "sheet_used": loaded["sheet_used"],
+                "sheets_available": loaded["sheets_available"],
+                "header_row": loaded["header_row"],
+                "columns": loaded["columns"],
+                "row_count": len(canonical_df),
+                "filename": filename,
+                "file_type": file_type,
+                "mapping": None,
+                "from_saved_profile": False,
+                "needs_confirmation": False,
+                "is_dv360_sdf": False,
+                "is_provided_media_plan": True,
+            }
 
     profile = mapping_profiles.load_profile(loaded["columns"], file_type)
     if profile is not None:
@@ -207,6 +306,8 @@ def ingest_and_map(file_bytes: bytes, filename: str, file_type: str) -> dict:
         "mapping": mapping,
         "from_saved_profile": from_profile,
         "needs_confirmation": needs_confirmation,
+        "is_dv360_sdf": False,
+        "is_provided_media_plan": False,
     }
 
 

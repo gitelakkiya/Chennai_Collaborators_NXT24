@@ -79,15 +79,30 @@ def _merge_multirow_header(raw: pd.DataFrame, header_row: int) -> list[str]:
 
 
 def _trim_to_data(body: pd.DataFrame) -> pd.DataFrame:
-    """Drop rows that are entirely blank, truncate at the first fully-blank
-    row (treated as the end of the real table — anything after a gap is
-    footer/notes), and drop any remaining row with fewer than 2 populated
-    cells (typical of a 'Total' footer row that only fills one or two
-    columns)."""
+    """Drop rows that are entirely blank, truncate at the first blank *run*
+    that isn't followed by more data within a few rows (treated as the end
+    of the real table — anything after a real gap is footer/notes), and
+    drop any remaining row with fewer than 2 populated cells (typical of a
+    'Total' footer row that only fills one or two columns).
+
+    A single blank row directly below the header is a common spacer, not
+    the end of the table — truncating on it unconditionally would discard
+    every real data row. Only treat a blank row as the end if nothing
+    resembling data follows it within the next few rows."""
     blank_mask = body.isna().all(axis=1)
-    if blank_mask.any():
-        first_blank = blank_mask.idxmax()
-        body = body.loc[:first_blank].iloc[:-1]
+    cutoff = None
+    for idx in blank_mask[blank_mask].index:
+        pos = body.index.get_loc(idx)
+        lookahead = body.iloc[pos + 1: pos + 4]
+        # A real data row has several populated cells; require more than the
+        # 2-cell floor a 'Total' footer row typically has, so a footer right
+        # after the blank gap still ends the table (matching the >= 2 filter
+        # below), while a genuine data row further down does not.
+        if lookahead.empty or (lookahead.notna().sum(axis=1) < 3).all():
+            cutoff = idx
+            break
+    if cutoff is not None:
+        body = body.loc[:cutoff].iloc[:-1]
     body = body[body.notna().sum(axis=1) >= 2]
     return body.reset_index(drop=True)
 

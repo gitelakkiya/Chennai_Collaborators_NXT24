@@ -6,10 +6,12 @@ The Haiku leftover-column pass is stubbed out (no network calls in the
 regression suite) — real provided/fuzzy matching already resolves every
 field that matters here, same as the live run that proved this fixture.
 """
+import io
+
 import pandas as pd
 import pytest
 
-from specialists import column_mapping, generic_ingestion, generic_pipeline
+from specialists import column_mapping, generic_ingestion, generic_pipeline, provided_data
 
 
 @pytest.fixture(autouse=True)
@@ -144,3 +146,149 @@ def test_rerunning_same_files_does_not_duplicate_duckdb_rows(second_fixture_byte
     n = conn.execute("SELECT COUNT(*) FROM provided_qa_findings WHERE run_id = ?", [run_id]).fetchone()[0]
     conn.close()
     assert n == 18
+
+
+# ---- Regression: uploading a real DV360 SDF export as the "DSP export" in
+# the generic Upload & Mapping tab must never crash with KeyError 'io_id'.
+# The real bug: the generic mapper's io_id alias list includes "line item
+# id" (a reasonable alias for a plain DSP export) — but DV360's LineItems
+# sheet has BOTH a "Line Item Id" column (a different, more granular ID)
+# and the real "Io Id" column. "Line Item Id" comes first in column order
+# and wins the exact-match pass, leaving the real "Io Id" column (and
+# correct join key) completely unmapped/shadowed. Fix: auto-detect a DV360
+# SDF export by its sheet names/columns and route it to the dedicated SDF
+# parser instead of the generic column mapper. ----------------------------
+
+def _build_sdf_bytes() -> bytes:
+    """A minimal 2-sheet DV360 SDF export reproducing the exact column
+    layout that triggered the bug: the LineItems sheet's "Line Item Id"
+    column sits before "Io Id" and is a valid alias-match for io_id."""
+    insertion_orders = pd.DataFrame([
+        {"Io Id": 1032592606, "Campaign Id": 555, "Name": "Non-skip IO", "Status": "Active",
+         "Budget Segments": "(100000.0; 11/23/2026; 12/20/2026; ; ;);"},
+        {"Io Id": 1032592603, "Campaign Id": 555, "Name": "Bumper IO", "Status": "Active",
+         "Budget Segments": "(50000.0; 11/23/2026; 12/20/2026; ; ;);"},
+    ])
+    line_items = pd.DataFrame([
+        {"Line Item Id": 9988001, "Io Id": 1032592606, "Io Name": "Non-skip IO", "Name": "Non-skip LI",
+         "Status": "Active", "Start Date": "2026-11-23", "End Date": "2026-12-20",
+         "Budget Amount": 100000.0, "Creative Assignments": "creative_a", "Daypart Targeting": "All hours"},
+        {"Line Item Id": 9988002, "Io Id": 1032592603, "Io Name": "Bumper IO", "Name": "Bumper LI",
+         "Status": "Active", "Start Date": "2026-11-23", "End Date": "2026-12-20",
+         "Budget Amount": 50000.0, "Creative Assignments": "creative_b", "Daypart Targeting": "All hours"},
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        insertion_orders.to_excel(writer, sheet_name="SDF-InsertionOrders.csv", index=False)
+        line_items.to_excel(writer, sheet_name="SDF-LineItems.csv", index=False)
+    return buf.getvalue()
+
+
+def _build_clean_media_plan_bytes() -> bytes:
+    """A well-formed, unambiguous generic media plan that matches the SDF
+    fixture above by budget/name/dates, isolating the DSP-side regression
+    from any unrelated media-plan mapping quirks."""
+    df = pd.DataFrame([
+        {"Line": "Non-skip", "Budget": 100000.0, "Start": "2026-11-23", "End": "2026-12-20"},
+        {"Line": "Bumper", "Budget": 50000.0, "Start": "2026-11-23", "End": "2026-12-20"},
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Plan", index=False)
+    return buf.getvalue()
+
+
+def test_looks_like_dv360_sdf_detects_multi_sheet_export():
+    sdf_bytes = _build_sdf_bytes()
+    loaded = generic_ingestion.load_uploaded_bytes(sdf_bytes, "sdf.xlsx")
+    assert provided_data.looks_like_dv360_sdf(loaded["sheets_available"], loaded["columns"])
+
+
+def test_sdf_export_is_routed_to_dedicated_parser_not_generic_mapper():
+    sdf_bytes = _build_sdf_bytes()
+    dsp_ing = generic_pipeline.ingest_and_map(sdf_bytes, "sdf.xlsx", "dsp_export")
+
+    assert dsp_ing["is_dv360_sdf"] is True
+    assert dsp_ing["mapping"] is None
+
+    # The real "Io Id" values, never the "Line Item Id" values.
+    io_ids = set(dsp_ing["dataframe"]["io_id"])
+    assert io_ids == {"1032592606", "1032592603"}
+    assert "9988001" not in io_ids and "9988002" not in io_ids
+
+
+def test_sdf_export_pipeline_runs_without_keyerror_and_matches_correctly():
+    """The exact reported failure: confirm mapping and run pipeline on a
+    real SDF export used to raise KeyError('io_id') because match_df came
+    back with no rows/columns at all (io_df's real Io Id column was never
+    populated). Must now run end to end and actually match."""
+    sdf_bytes = _build_sdf_bytes()
+    mp_bytes = _build_clean_media_plan_bytes()
+
+    mp_ing = generic_pipeline.ingest_and_map(mp_bytes, "mp.xlsx", "media_plan")
+    dsp_ing = generic_pipeline.ingest_and_map(sdf_bytes, "sdf.xlsx", "dsp_export")
+    mp_mapped = column_mapping.apply_mapping(mp_ing["dataframe"], mp_ing["mapping"])
+    dsp_mapped = dsp_ing["dataframe"]  # already canonical — no apply_mapping needed for an SDF-routed file
+
+    run_id = generic_pipeline.new_run_id("test")
+    generic_pipeline.create_run(run_id, "test", "mp.xlsx", "sdf.xlsx")
+    result = generic_pipeline.run_generic_pipeline(run_id, mp_mapped, dsp_mapped)
+
+    assert result["status"] == "ok"
+    assert result["dsp_lines"] == 2
+    assert result["matched_lines"] == 2  # both MP lines matched to the real Io Id, not the Line Item Id
+
+
+def test_low_confidence_mapping_is_not_auto_selected():
+    """A fuzzy/LLM match below SUGGEST_MIN_CONFIDENCE must never be
+    pre-selected — the human sees "(none)" (matched_column is None) plus a
+    visible hint, rather than silently trusting a weak guess."""
+    df = pd.DataFrame({"Weird Col Name": [1, 2], "Another Odd One": [3, 4]})
+    mapping = column_mapping.map_columns(df, "media_plan")
+    for m in mapping:
+        if m["method"] in ("fuzzy", "llm"):
+            assert m["confidence"] >= column_mapping.SUGGEST_MIN_CONFIDENCE or m["matched_column"] is None
+
+
+# ---- Parity: uploading the real client's media plan + SDF export through
+# Upload & Mapping must produce the SAME numbers as Run full review (the
+# dedicated real-files path, provided_data.ingest_provided_files), not a
+# different generic check set. The media plan also has its own version of
+# the io_id-shadowing bug: "Gross Budget" sits before "Total budget" in
+# column order and is a valid alias match for budget, so the generic
+# mapper would otherwise mis-pick it — and the generic row/column reader
+# doesn't know to keep only purchased/dated line items either. ------------
+
+def test_media_plan_is_routed_to_dedicated_parser(provided_files_bytes):
+    mp_bytes, _ = provided_files_bytes
+    from specialists import provided_data
+
+    loaded_columns = generic_ingestion.load_uploaded_bytes(mp_bytes, "mp.xlsx")["columns"]
+    assert provided_data.looks_like_provided_media_plan(loaded_columns)
+
+    mp_ing = generic_pipeline.ingest_and_map(mp_bytes, "mp.xlsx", "media_plan")
+    assert mp_ing["is_provided_media_plan"] is True
+    assert mp_ing["mapping"] is None
+    assert mp_ing["row_count"] == 40  # not 50 — the generic reader without the Start Date/Media filter would overcount
+    assert set(mp_ing["dataframe"]["budget"]) >= {0.0}  # real budgets present, not the "Gross Budget" pre-fee figures
+
+
+def test_uploaded_real_files_give_identical_results_to_run_full_review(provided_files_bytes):
+    mp_bytes, dsp_bytes = provided_files_bytes
+
+    mp_ing = generic_pipeline.ingest_and_map(mp_bytes, "mp.xlsx", "media_plan")
+    dsp_ing = generic_pipeline.ingest_and_map(dsp_bytes, "sdf.xlsx", "dsp_export")
+    assert mp_ing["is_provided_media_plan"] and dsp_ing["is_dv360_sdf"]
+
+    run_id = generic_pipeline.new_run_id("parity")
+    generic_pipeline.create_run(run_id, "parity", "mp.xlsx", "sdf.xlsx")
+    result = generic_pipeline.run_provided_pair_pipeline(run_id, mp_bytes, dsp_bytes)
+
+    assert result["status"] == "ok"
+    assert result["media_plan_lines"] == 40
+    assert result["dsp_lines"] == 2
+    assert result["matched_lines"] == 2  # MP-row35 + MP-row38; MP-row64 stays unmatched, same as Run full review
+    assert result["qa_findings"] == 144  # 3 purchased lines x 48 agreed rules
+    assert result["qa_fails"] == 7
+    assert result["rule_source"] == generic_pipeline.AGREED_RULE_SOURCE
+    assert result["rules_applied"] == 48

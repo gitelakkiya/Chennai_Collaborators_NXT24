@@ -141,3 +141,17 @@ def second_fixture_bytes():
     with open(os.path.join(FIXTURES_DIR, "second_dsp_export.csv"), "rb") as f:
         dsp_bytes = f.read()
     return mp_bytes, dsp_bytes
+
+
+@pytest.fixture
+def provided_files_bytes():
+    """The real client media brief + SDF export, as raw bytes — for testing
+    the generic Upload & Mapping tab's auto-detection/routing against the
+    exact files it's meant to recognize."""
+    from specialists import provided_data
+
+    with open(os.path.join(PROVIDED_DIR, provided_data.MEDIA_PLAN_FILE), "rb") as f:
+        mp_bytes = f.read()
+    with open(os.path.join(PROVIDED_DIR, provided_data.SDF_EXPORT_FILE), "rb") as f:
+        dsp_bytes = f.read()
+    return mp_bytes, dsp_bytes

@@ -19,15 +19,25 @@ import pandas as pd
 
 AUTO_ACCEPT_CONFIDENCE = 0.90
 FUZZY_MIN_CONFIDENCE = 0.55
+# Below this, a fuzzy/LLM guess is never pre-selected in the mapping table —
+# the dropdown defaults to "(none) - please choose" instead, so a human
+# always makes the call rather than silently trusting a weak guess (even
+# one that happens to be "confident" by method, like a too-permissive
+# alias collision).
+SUGGEST_MIN_CONFIDENCE = 0.70
 
 CANONICAL_SCHEMAS = {
     "media_plan": {
         "line_name": {"required": True, "aliases": [
             "media", "line item", "line_item", "campaign", "name", "media name",
             "io name", "placement", "media plan line", "description"]},
+        # "gross budget" is listed last on purpose: a gross/pre-fee figure
+        # should never shadow a more specific "total"/"net" budget column
+        # that also exists in the same file (see the preference rule in
+        # map_columns' exact-match pass).
         "budget": {"required": True, "aliases": [
-            "budget", "total budget", "planned budget", "amount", "net budget",
-            "media budget", "gross budget", "cost"]},
+            "budget", "total budget", "net budget", "planned budget", "amount",
+            "media budget", "cost", "gross budget"]},
         "currency": {"required": False, "aliases": ["currency", "curr", "ccy"]},
         "start_date": {"required": True, "aliases": [
             "start date", "start", "flight start", "begin date", "from date", "flight start date"]},
@@ -119,18 +129,31 @@ def map_columns(df: pd.DataFrame, file_type: str) -> list[dict]:
     used_cols: set[str] = set()
     results: dict[str, dict] = {}
 
-    # Pass 1: exact match.
-    for col in source_cols:
-        norm = _normalize(col)
-        for field, info in schema.items():
-            if field in results:
+    # Pass 1: exact match. For each field, consider every unclaimed column
+    # that exactly matches one of its alias names, and prefer whichever
+    # alias is listed earliest (more specific/trusted terms are listed
+    # first per field — e.g. budget's "total budget"/"net budget" ahead of
+    # "gross budget") rather than just the first matching column in file
+    # order. This matters because a file can have more than one
+    # plausible-looking column for the same field (a pre-fee "Gross
+    # Budget" alongside the real "Total budget"), and column order alone
+    # is not a reliable signal for which one is correct.
+    for field, info in schema.items():
+        names = [field.replace("_", " ")] + info["aliases"]
+        normed_names = [_normalize(n) for n in names]
+        best = None  # (alias_rank, col_order, col)
+        for col_order, col in enumerate(source_cols):
+            if col in used_cols:
                 continue
-            names = [field.replace("_", " ")] + info["aliases"]
-            if norm in {_normalize(n) for n in names}:
-                results[field] = {"canonical_field": field, "matched_column": col,
-                                   "confidence": 1.0, "method": "exact"}
-                used_cols.add(col)
-                break
+            norm = _normalize(col)
+            if norm in normed_names:
+                alias_rank = normed_names.index(norm)
+                if best is None or alias_rank < best[0]:
+                    best = (alias_rank, col_order, col)
+        if best is not None:
+            results[field] = {"canonical_field": field, "matched_column": best[2],
+                               "confidence": 1.0, "method": "exact"}
+            used_cols.add(best[2])
 
     # Pass 2: fuzzy match among remaining columns/fields.
     remaining_fields = {f: i for f, i in schema.items() if f not in results}
@@ -162,6 +185,14 @@ def map_columns(df: pd.DataFrame, file_type: str) -> list[dict]:
         entry = results.get(field, {"canonical_field": field, "matched_column": None,
                                      "confidence": 0.0, "method": "unmapped"})
         entry["required"] = info["required"]
+        # A fuzzy/LLM guess below SUGGEST_MIN_CONFIDENCE is too weak to
+        # pre-fill — keep it as a visible hint (suggested_column) but never
+        # auto-select it, so "(none) - please choose" is what the human
+        # actually sees and must act on.
+        if entry["method"] in ("fuzzy", "llm") and entry["confidence"] < SUGGEST_MIN_CONFIDENCE:
+            entry["suggested_column"] = entry["matched_column"]
+            entry["suggested_confidence"] = entry["confidence"]
+            entry["matched_column"] = None
         entry["needs_confirmation"] = (
             entry["matched_column"] is None and info["required"]
         ) or entry["confidence"] < AUTO_ACCEPT_CONFIDENCE

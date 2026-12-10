@@ -64,6 +64,31 @@ def _display(value, not_set=NOT_SET_SDF):
 
 # ---- Media plan -------------------------------------------------------------
 
+PROVIDED_MP_SIGNATURE_COLUMNS = {"week from", "week to", "media", "format/targeting", "total budget"}
+
+
+def looks_like_provided_media_plan(columns: list) -> bool:
+    """True if an uploaded media plan structurally matches the real
+    client's 'Media brief' template (Week from/Week to, Media, Format/
+    Targeting, Total budget, ...) — routed to this dedicated parser
+    instead of the generic column mapper, which otherwise reads every
+    option row (not just ones with a real Start Date + Media) and can
+    mis-pick a pre-fee column like 'Gross Budget' (which also appears in
+    this template, ahead of 'Total budget' in column order) as the budget
+    field via a plain alias match."""
+    norm_cols = {str(c).strip().lower() for c in columns}
+    return PROVIDED_MP_SIGNATURE_COLUMNS.issubset(norm_cols)
+
+
+def load_media_plan_from_bytes(file_bytes: bytes) -> pd.DataFrame:
+    """Same parse as load_media_plan(), for an uploaded media brief (any
+    in-memory .xlsx with a 'Plan' sheet in this exact template)."""
+    import io as _io
+
+    raw = pd.read_excel(_io.BytesIO(file_bytes), sheet_name="Plan", header=None)
+    return _finish_media_plan(raw)
+
+
 def load_media_plan() -> pd.DataFrame:
     """Parse the 'Plan' sheet of the media brief. The sheet is not a clean
     table: rows 0-10 are a metadata header block, row 11 is the real column
@@ -72,7 +97,11 @@ def load_media_plan() -> pd.DataFrame:
     — that's what separates real line items from the header/footer noise.
     """
     path = os.path.join(PROVIDED_DIR, MEDIA_PLAN_FILE)
-    raw = pd.read_excel(path, sheet_name="Plan", header=None)
+    with open(path, "rb") as f:
+        return load_media_plan_from_bytes(f.read())
+
+
+def _finish_media_plan(raw: pd.DataFrame) -> pd.DataFrame:
     header_row = raw.iloc[11]
     cols = [str(c).strip() if pd.notna(c) else f"col_{i}" for i, c in enumerate(header_row)]
     body = raw.iloc[12:].copy()
@@ -96,6 +125,29 @@ def load_media_plan() -> pd.DataFrame:
     return out.reset_index(drop=True)
 
 
+def media_plan_bytes_to_canonical_df(file_bytes: bytes) -> pd.DataFrame:
+    """Build the generic pipeline's public canonical MP schema (line_name,
+    budget, currency, start_date, end_date, format, targeting, net_cpm)
+    directly from an uploaded media plan matching the real client's 'Media
+    brief' template — skipping the generic column mapper for the reason
+    given in looks_like_provided_media_plan(). $0-budget (unpurchased
+    option) lines are kept here, same as load_media_plan() — the
+    not-purchased/zero-budget exclusion happens downstream in
+    match_media_plan_to_dsp(), not at ingestion, so both paths apply it
+    identically."""
+    internal = load_media_plan_from_bytes(file_bytes)
+    return pd.DataFrame({
+        "line_name": internal["media"],
+        "budget": internal["planned_budget"],
+        "currency": None,
+        "start_date": internal["start_date"],
+        "end_date": internal["end_date"],
+        "format": internal["format"],
+        "targeting": None,
+        "net_cpm": internal["net_cpm"],
+    })
+
+
 # ---- DSP export (DV360 SDF) --------------------------------------------------
 
 def _parse_budget_segment(seg: str):
@@ -117,18 +169,74 @@ def _parse_budget_segment(seg: str):
     return amount, (start.date() if pd.notna(start) else None), (end.date() if pd.notna(end) else None)
 
 
+_SDF_SHEET_KEYWORDS = ["insertionorders", "lineitems", "adgroupads", "adgroups"]
+
+
+def _find_sdf_sheet(sheet_names: list, keyword: str):
+    for sn in sheet_names:
+        norm = re.sub(r"[^a-z0-9]", "", str(sn).lower())
+        if keyword in norm:
+            return sn
+    return None
+
+
+def looks_like_dv360_sdf(sheets_available: list | None, columns: list) -> bool:
+    """True if an uploaded file structurally matches a DV360 SDF export —
+    multiple sheets named InsertionOrders/LineItems/AdGroups/AdGroupAds, or
+    (a single detected sheet) DV360-specific columns like 'Io Id' alongside
+    'Budget Segments' or 'Line Item Id'. This matters because the generic
+    column mapper has no way to know DV360's Insertion-Order-vs-Line-Item
+    ID distinction — a plain alias match for "line item id" will happily
+    (and wrongly) claim the io_id slot ahead of the real 'Io Id' column, so
+    a recognized SDF export is routed to this dedicated parser instead."""
+    sheet_names = [s for s in (sheets_available or []) if s]
+    sdf_sheet_hits = sum(1 for kw in _SDF_SHEET_KEYWORDS if _find_sdf_sheet(sheet_names, kw))
+    if sdf_sheet_hits >= 2:
+        return True
+
+    norm_cols = {str(c).strip().lower() for c in columns}
+    has_io_id = "io id" in norm_cols
+    has_budget_segments = "budget segments" in norm_cols
+    has_line_item_id = "line item id" in norm_cols
+    return has_io_id and (has_budget_segments or has_line_item_id)
+
+
+def load_dsp_export_from_bytes(file_bytes: bytes) -> dict:
+    """Same parse as load_dsp_export(), for an uploaded SDF export (any
+    in-memory .xlsx). Only the InsertionOrders sheet is required — LineItems/
+    AdGroups/AdGroupAds are used when present but a generic upload missing
+    them still parses (those sheets only feed the checklist's deeper
+    LineItem/AdGroup/Ad-level rules, not budget/flight/status/Io Id)."""
+    import io as _io
+
+    xl = pd.ExcelFile(_io.BytesIO(file_bytes))
+    names = xl.sheet_names
+    io_sheet = _find_sdf_sheet(names, "insertionorders")
+    if io_sheet is None:
+        raise ValueError("No 'InsertionOrders' sheet found in this SDF export.")
+    li_sheet = _find_sdf_sheet(names, "lineitems")
+    ag_sheet = _find_sdf_sheet(names, "adgroups")
+    ads_sheet = _find_sdf_sheet(names, "adgroupads")
+
+    io = pd.read_excel(xl, sheet_name=io_sheet)
+    li = pd.read_excel(xl, sheet_name=li_sheet) if li_sheet else pd.DataFrame()
+    ag = pd.read_excel(xl, sheet_name=ag_sheet) if ag_sheet else pd.DataFrame()
+    ads = pd.read_excel(xl, sheet_name=ads_sheet) if ads_sheet else pd.DataFrame()
+    return _finish_dsp_export(io, li, ag, ads)
+
+
 def load_dsp_export() -> dict:
     """Parse the 4 SDF sheets into a joined view keyed by Io Id. The SDF is
     DV360's structural/config export — it has no delivery or spend numbers;
     those live in the pacing doc instead.
     """
     path = os.path.join(PROVIDED_DIR, SDF_EXPORT_FILE)
-    io = pd.read_excel(path, sheet_name="SDF-InsertionOrders.csv")
-    li = pd.read_excel(path, sheet_name="SDF-LineItems.csv")
-    ag = pd.read_excel(path, sheet_name="SDF-AdGroups.csv")
-    ads = pd.read_excel(path, sheet_name="SDF-AdGroupAds.csv")
+    with open(path, "rb") as f:
+        return load_dsp_export_from_bytes(f.read())
 
-    budgets = io["Budget Segments"].apply(_parse_budget_segment)
+
+def _finish_dsp_export(io: pd.DataFrame, li: pd.DataFrame, ag: pd.DataFrame, ads: pd.DataFrame) -> dict:
+    budgets = io["Budget Segments"].apply(_parse_budget_segment) if "Budget Segments" in io else [(None, None, None)] * len(io)
     io = io.copy()
     io["budget"] = [b[0] for b in budgets]
     io["flight_start"] = [b[1] for b in budgets]
@@ -137,15 +245,47 @@ def load_dsp_export() -> dict:
     # IDs are identifiers, not numbers — keep them as strings everywhere from
     # ingestion onward so matching and display never pick up a stray ".0".
     io["Io Id"] = _id_str(io["Io Id"])
-    io["Campaign Id"] = _id_str(io["Campaign Id"])
-    li["Io Id"] = _id_str(li["Io Id"])
-    li["Line Item Id"] = _id_str(li["Line Item Id"])
-    ag["Line Item Id"] = _id_str(ag["Line Item Id"])
-    ag["Ad Group Id"] = _id_str(ag["Ad Group Id"])
-    ads["Ad Group Id"] = _id_str(ads["Ad Group Id"])
-    ads["Ad Id"] = _id_str(ads["Ad Id"])
+    if "Campaign Id" in io:
+        io["Campaign Id"] = _id_str(io["Campaign Id"])
+    if "Io Id" in li:
+        li["Io Id"] = _id_str(li["Io Id"])
+    if "Line Item Id" in li:
+        li["Line Item Id"] = _id_str(li["Line Item Id"])
+    if "Line Item Id" in ag:
+        ag["Line Item Id"] = _id_str(ag["Line Item Id"])
+    if "Ad Group Id" in ag:
+        ag["Ad Group Id"] = _id_str(ag["Ad Group Id"])
+    if "Ad Group Id" in ads:
+        ads["Ad Group Id"] = _id_str(ads["Ad Group Id"])
+    if "Ad Id" in ads:
+        ads["Ad Id"] = _id_str(ads["Ad Id"])
 
     return {"io": io, "li": li, "ag": ag, "ads": ads}
+
+
+def sdf_bytes_to_canonical_dsp_df(file_bytes: bytes) -> pd.DataFrame:
+    """Build the generic pipeline's public canonical DSP schema (line_name,
+    io_id, budget, currency, start_date, end_date, status, spend_to_date,
+    format, targeting) directly from an uploaded DV360 SDF export's
+    InsertionOrders sheet — skipping the generic column mapper entirely for
+    the reason given in looks_like_dv360_sdf()."""
+    sdf = load_dsp_export_from_bytes(file_bytes)
+    io = sdf["io"]
+    rows = []
+    for _, r in io.iterrows():
+        rows.append({
+            "line_name": r.get("Name"),
+            "io_id": r.get("Io Id"),
+            "budget": r.get("budget"),
+            "currency": None,
+            "start_date": r.get("flight_start"),
+            "end_date": r.get("flight_end"),
+            "status": r.get("Status"),
+            "spend_to_date": None,  # the SDF is DV360's structural/config export — it has no delivery/spend numbers
+            "format": None,
+            "targeting": None,
+        })
+    return pd.DataFrame(rows)
 
 
 # ---- QA checklist (48 rules, numbered as in the inspection report) ---------
@@ -658,15 +798,22 @@ def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
     return findings
 
 
-def run_provided_pre_launch_qa() -> dict:
+def run_provided_pre_launch_qa(mp_df: pd.DataFrame | None = None, dsp: dict | None = None) -> dict:
     """Phase 1 entry point: ingest all 4 provided files, match every media
     plan line to a DSP insertion order (with confidence + method for human
     verification), then run the real 48-rule QA checklist against every
     matched pair. Unmatched/unpurchased lines are reported, never silently
     dropped.
-    """
-    mp_df = load_media_plan()
-    dsp = load_dsp_export()
+
+    mp_df/dsp let a caller outside the bundled-provided-files path (the
+    generic Upload & Mapping tab, once it's auto-detected both an uploaded
+    media plan and DSP export as this exact real-client layout) run this
+    SAME 48-rule engine against uploaded bytes instead of the bundled
+    files, for byte-identical results to Run full review."""
+    if mp_df is None:
+        mp_df = load_media_plan()
+    if dsp is None:
+        dsp = load_dsp_export()
     io_df, li_df, ag_df, ads_df = dsp["io"], dsp["li"], dsp["ag"], dsp["ads"]
     match_df = match_media_plan_to_dsp(mp_df, io_df)
 
@@ -708,17 +855,20 @@ def run_provided_pre_launch_qa() -> dict:
     }
 
 
-def ingest_provided_files(run_id: str = "provided-files") -> dict:
+def ingest_provided_files(run_id: str = "provided-files", mp_df: pd.DataFrame | None = None,
+                           dsp: dict | None = None) -> dict:
     """Run the Phase 1 pipeline and persist the match table + QA findings to
     DuckDB, replacing any previous ingestion for this run_id (other runs'
     data is untouched). This is the function exposed to the agent/dashboard —
     run_provided_pre_launch_qa() itself is pure and has no DB side effects, so
     it stays easy to unit test.
+
+    mp_df/dsp: see run_provided_pre_launch_qa() — passed through unchanged.
     """
     from db import get_conn, init_schema
 
     init_schema()
-    result = run_provided_pre_launch_qa()
+    result = run_provided_pre_launch_qa(mp_df, dsp)
 
     conn = get_conn()
     conn.execute("DELETE FROM provided_mp_dsp_match WHERE run_id = ?", [run_id])
