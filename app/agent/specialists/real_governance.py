@@ -174,6 +174,16 @@ def log_mapping_confirmation(actor: str, run_id: str, file_type: str, columns: l
                "Human confirmed column mapping before pipeline ran.", run_id=run_id)
 
 
+def log_manual_pacing_entry(actor: str, run_id: str, rows: list[dict]) -> None:
+    """Record who manually entered which campaigns into the pacing agent and
+    when — manual rows bypass file upload entirely, so this is the only
+    audit trail of their existence."""
+    accounts = [f"{r.get('account')}/{r.get('platform') or '-'}" for r in rows]
+    _log_audit(actor, f"run:{run_id}:pacing-manual", f"manual-entry::pacing::{run_id}",
+               f"accounts: {accounts}", "Add manually-entered campaigns to pacing run",
+               "manual_entry_logged", f"{len(rows)} manually-entered campaign row(s).", run_id=run_id)
+
+
 def assess_risk_tier(source: str, identifier, text: str, pct_change: float | None = None) -> tuple[str, str]:
     """Return (risk_tier, reason). High-impact = budget change >20%, pause, or
     flight-date change -> 'Senior approval required'; everything else is

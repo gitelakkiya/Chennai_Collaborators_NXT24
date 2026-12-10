@@ -106,102 +106,211 @@ def _clean_key(v) -> str:
     return str(v).strip().lower() if v is not None and pd.notna(v) else ""
 
 
-def normalize_setup(setup_df: pd.DataFrame) -> list[dict]:
+# Required per row (section 1 of the ask): everything else (Platform, Market,
+# Brand, daily spend, a tracker sheet) is optional and must never fail the
+# whole table — a row missing one of these is listed separately as
+# "Skipped - missing <field>" rather than crashing or being silently dropped.
+REQUIRED_SETUP_FIELDS = [
+    ("account", "campaign/account name"), ("start_date", "start date"),
+    ("end_date", "end date"), ("total_budget", "total budget"),
+]
+
+
+def _missing_required_field(s: dict) -> str | None:
+    for field, label in REQUIRED_SETUP_FIELDS:
+        val = s.get(field)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            return label
+    if s["total_budget"] == 0:
+        return "total budget — budget is zero"
+    return None
+
+
+def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
     """Parse the mapped Setup DataFrame's raw cells into clean rows:
     {account, platform, market, brand, start_date, end_date, total_budget}
     (dates/currency parsed via normalization.py; missing/unparseable ->
-    None, never silently defaulted)."""
+    None, never silently defaulted). Platform/market/brand are optional and
+    default to None when the column wasn't mapped at all."""
+    if setup_df is None or setup_df.empty:
+        return []
     rows = []
     for _, r in setup_df.iterrows():
         start = normalization.parse_date_ambiguous(r.get("start_date"))["date"]
         end = normalization.parse_date_ambiguous(r.get("end_date"))["date"]
         budget = normalization.parse_currency(r.get("total_budget"))["amount"]
         rows.append({
-            "account": r.get("account"), "platform": r.get("platform"), "market": r.get("market"),
-            "brand": r.get("brand") if "brand" in setup_df.columns else None,
+            "account": r.get("account"), "platform": r.get("platform") or None,
+            "market": r.get("market") or None, "brand": r.get("brand") or None,
             "start_date": start, "end_date": end, "total_budget": budget,
+            "source": "Uploaded", "manual_spend_till_date": None, "manual_daily_spend": None,
         })
     return rows
 
 
-def normalize_spend(spend_df: pd.DataFrame) -> pd.DataFrame:
+def validate_manual_rows(manual_rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Validate+normalize raw manual-entry rows from the dashboard's
+    st.data_editor (keys: account/Campaign, start_date/Start Date,
+    end_date/End Date, total_budget/Total Budget, platform/Platform,
+    spend_till_date/Spend till date, daily_spend/Daily Spend). Returns
+    (valid_normalized_rows, errors) — errors is
+    [{"row_index", "account", "errors": [...]}] for any row that fails
+    validation (end before start, budget <= 0, a required field blank);
+    a row with errors is never silently accepted or silently dropped."""
+    def _get(r, *keys):
+        for k in keys:
+            if r.get(k) not in (None, ""):
+                return r.get(k)
+        return None
+
+    valid, errors = [], []
+    for i, r in enumerate(manual_rows):
+        row_errors = []
+        account = _get(r, "account", "Campaign")
+        start = normalization.parse_date_ambiguous(_get(r, "start_date", "Start Date"))["date"]
+        end = normalization.parse_date_ambiguous(_get(r, "end_date", "End Date"))["date"]
+        budget = normalization.parse_currency(_get(r, "total_budget", "Total Budget"))["amount"]
+
+        if not account or not str(account).strip():
+            row_errors.append("Campaign is required")
+        if start is None:
+            row_errors.append("Start Date is required")
+        if end is None:
+            row_errors.append("End Date is required")
+        if start is not None and end is not None and end < start:
+            row_errors.append("End Date must be on or after Start Date")
+        if budget is None:
+            row_errors.append("Total Budget is required")
+        elif budget <= 0:
+            row_errors.append("Total Budget must be greater than 0")
+
+        if row_errors:
+            errors.append({"row_index": i, "account": account, "errors": row_errors})
+            continue
+
+        valid.append({
+            "account": account, "platform": _get(r, "platform", "Platform"),
+            "market": _get(r, "market", "Market"), "brand": _get(r, "brand", "Brand"),
+            "start_date": start, "end_date": end, "total_budget": budget,
+            "manual_spend_till_date": normalization.parse_currency(_get(r, "spend_till_date", "Spend till date"))["amount"],
+            "manual_daily_spend": normalization.parse_currency(_get(r, "daily_spend", "Daily Spend"))["amount"],
+            "source": "Manual",
+        })
+    return valid, errors
+
+
+def merge_manual_rows(uploaded_rows: list[dict], manual_rows: list[dict]) -> list[dict]:
+    """Merge normalized manual rows into normalized uploaded Setup rows —
+    manual wins on a duplicate (account, platform) key, so correcting a
+    row's budget/dates by hand overrides the uploaded version rather than
+    appending a second one."""
+    by_key = {(_clean_key(r["account"]), _clean_key(r.get("platform"))): r for r in uploaded_rows}
+    for m in manual_rows:
+        by_key[(_clean_key(m["account"]), _clean_key(m.get("platform")))] = m
+    return list(by_key.values())
+
+
+def normalize_spend(spend_df: pd.DataFrame | None) -> pd.DataFrame:
     """Parse the mapped Spend DataFrame's raw cells into clean rows with a
     real date and float cost column, dropping rows with an unparseable day
-    (never silently zeroed into the totals)."""
+    (never silently zeroed into the totals). A missing Spend sheet entirely
+    (optional per the ask) returns an empty frame with the right columns,
+    never an error."""
+    cols = ["market", "day", "account", "cost", "platform"]
+    if spend_df is None or spend_df.empty:
+        return pd.DataFrame(columns=cols)
     out = spend_df.copy()
     out["day"] = out["day"].apply(lambda v: normalization.parse_date_ambiguous(v)["date"])
     out["cost"] = out["cost"].apply(lambda v: normalization.parse_currency(v)["amount"])
     out = out[out["day"].notna()]
+    for c in cols:
+        if c not in out.columns:
+            out[c] = None
     return out
 
 
 # ---- Core calculation ----------------------------------------------------
 
-def _spend_for(spend_df: pd.DataFrame, account: str, platform: str) -> pd.DataFrame:
-    return spend_df[
-        (spend_df["account"].apply(_clean_key) == _clean_key(account))
-        & (spend_df["platform"].apply(_clean_key) == _clean_key(platform))
-    ]
+def _spend_for(spend_df: pd.DataFrame, account: str, platform: str | None) -> pd.DataFrame:
+    """Match Spend rows to a Setup row on account, and on platform too only
+    when both sides actually carry usable platform data — Platform is
+    optional, so a Setup row (or an entire Spend sheet) without it matches
+    on campaign/account name alone rather than matching nothing at all."""
+    if spend_df.empty:
+        return spend_df
+    mask = spend_df["account"].apply(_clean_key) == _clean_key(account)
+    spend_has_platform = "platform" in spend_df.columns and spend_df["platform"].notna().any()
+    if platform and spend_has_platform:
+        mask &= spend_df["platform"].apply(_clean_key) == _clean_key(platform)
+    return spend_df[mask]
 
 
-def _cant_check(row: dict, missing_field: str) -> dict:
-    row["status"] = f"Can't check - missing {missing_field}"
-    for field in ("total_days", "days_passed", "spend_till_date", "forecasted_spend",
-                  "avg_daily_budget_needed", "daily_spend", "pacing", "budget_difference",
-                  "projected_spend", "projected_over_under"):
-        row.setdefault(field, None)
-    return row
+def _flight_status(as_of: date, start_date: date, end_date: date) -> str:
+    if as_of < start_date:
+        return "Not started"
+    if as_of > end_date:
+        return "Ended"
+    return "Live"
 
 
-def compute_pacing_row(account: str, platform: str, market: str, brand, start_date, end_date,
-                        total_budget, account_spend: pd.DataFrame, as_of: date) -> dict:
+def compute_pacing_row(account: str, platform, market, brand, start_date: date, end_date: date,
+                        total_budget: float, account_spend: pd.DataFrame, as_of: date,
+                        manual_spend_till_date: float | None = None,
+                        manual_daily_spend: float | None = None, source: str = "Uploaded") -> dict:
+    """Required fields (account/start/end/budget) are guaranteed present by
+    the caller (compute_pacing_table skips rows missing them before this is
+    called). Always computable from just those: Total Days, Days Passed,
+    Days Remaining, Forecasted Spend, planned daily budget, flight status.
+    Spend-dependent fields (Spend till date, Avg Spend needed, Daily Spend,
+    Pacing, Budget Difference, projected spend, and the pacing-bucket
+    Status) are only set when spend data is available — from a daily Spend
+    sheet match, or a manual direct override — otherwise left None (shown
+    as "-" by the dashboard, not 0 and not an error)."""
     row = {
         "date": as_of, "market": market, "platform": platform, "account": account, "brand": brand,
-        "start_date": start_date, "end_date": end_date, "total_budget": total_budget,
+        "start_date": start_date, "end_date": end_date, "total_budget": total_budget, "source": source,
     }
 
-    if start_date is None:
-        return _cant_check(row, "start date")
-    if end_date is None:
-        return _cant_check(row, "end date")
-    if total_budget is None:
-        return _cant_check(row, "total budget")
-    if total_budget == 0:
-        return _cant_check(row, "total budget — budget is zero")
-
     total_days = (end_date - start_date).days + 1
+    days_passed = max(0, min((as_of - start_date).days + 1, total_days))
+    days_remaining = total_days - days_passed
     row["total_days"] = total_days
-
-    if as_of < start_date:
-        row["days_passed"] = 0
-        row["spend_till_date"] = 0.0
-        row["forecasted_spend"] = 0.0
-        row["avg_daily_budget_needed"] = round(total_budget / total_days, 2) if total_days else None
-        row["daily_spend"] = 0.0
-        row["pacing"] = None
-        row["budget_difference"] = None
-        row["projected_spend"] = None
-        row["projected_over_under"] = None
-        row["status"] = "Not started"
-        return row
-
-    days_passed_raw = (as_of - start_date).days + 1
-    days_passed = max(0, min(days_passed_raw, total_days))
     row["days_passed"] = days_passed
+    row["days_remaining"] = days_remaining
+    row["planned_daily_budget"] = round(total_budget / total_days, 2) if total_days else None
 
-    window_end = min(end_date, as_of)
-    spend_window = account_spend[(account_spend["day"] >= start_date) & (account_spend["day"] <= window_end)]
-    spend_till_date = float(spend_window["cost"].sum())
-    row["spend_till_date"] = round(spend_till_date, 2)
+    flight_status = _flight_status(as_of, start_date, end_date)
+    row["flight_status"] = flight_status
 
-    forecasted_spend = (total_budget / total_days) * days_passed
+    forecasted_spend = (total_budget / total_days) * days_passed if total_days else 0.0
     row["forecasted_spend"] = round(forecasted_spend, 2)
 
-    daily_spend_rows = account_spend[account_spend["day"] == as_of]
-    daily_spend = float(daily_spend_rows["cost"].sum()) if not daily_spend_rows.empty else 0.0
+    spend_available = (manual_spend_till_date is not None or manual_daily_spend is not None
+                        or not account_spend.empty)
+    row["spend_available"] = spend_available
+
+    if not spend_available:
+        for field in ("spend_till_date", "avg_daily_budget_needed", "daily_spend", "pacing",
+                       "budget_difference", "projected_spend", "projected_over_under"):
+            row[field] = None
+        row["status"] = flight_status
+        return row
+
+    if manual_spend_till_date is not None:
+        spend_till_date = manual_spend_till_date
+    else:
+        window_end = min(end_date, as_of)
+        spend_window = account_spend[(account_spend["day"] >= start_date) & (account_spend["day"] <= window_end)]
+        spend_till_date = float(spend_window["cost"].sum())
+    row["spend_till_date"] = round(spend_till_date, 2)
+
+    if manual_daily_spend is not None:
+        daily_spend = manual_daily_spend
+    else:
+        daily_spend_rows = account_spend[account_spend["day"] == as_of]
+        daily_spend = float(daily_spend_rows["cost"].sum()) if not daily_spend_rows.empty else 0.0
     row["daily_spend"] = round(daily_spend, 2)
 
-    days_remaining = total_days - days_passed
     if days_remaining > 0:
         avg_daily_budget_needed = (total_budget - spend_till_date) / days_remaining
         row["avg_daily_budget_needed"] = round(avg_daily_budget_needed, 2)
@@ -218,10 +327,12 @@ def compute_pacing_row(account: str, platform: str, market: str, brand, start_da
     row["projected_spend"] = round(projected_spend, 2)
     row["projected_over_under"] = round(projected_spend - total_budget, 2)
 
-    if as_of > end_date:
+    if flight_status == "Ended":
         row["status"] = "Flight ended"
+    elif flight_status == "Not started":
+        row["status"] = "Not started"
     elif pacing is None:
-        row["status"] = "Can't check - missing total budget"
+        row["status"] = "Can't check - pacing undefined"
     elif pacing > 1.05:
         row["status"] = "Overpacing"
     elif pacing < 0.95:
@@ -231,54 +342,68 @@ def compute_pacing_row(account: str, platform: str, market: str, brand, start_da
     return row
 
 
-def compute_pacing_table(setup_df: pd.DataFrame, spend_df: pd.DataFrame, as_of: date | None = None) -> dict:
-    """Entry point: one row per account+platform in the Setup sheet, matched
-    against Spend rows on (account, platform). Accounts in Setup with no
-    matching Spend rows still get a row (spend=0) with a flag; Spend rows
-    for an account+platform not in Setup are reported separately by
-    detect_unplanned_spend, never silently dropped or merged in."""
+def compute_pacing_table(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame | None,
+                          as_of: date | None = None, manual_rows: list[dict] | None = None) -> dict:
+    """Entry point: one row per account(+platform, if given) in Setup (an
+    uploaded sheet, manual entries, or both — manual wins on a duplicate
+    key). Works with only a Setup upload, only manual rows, or a mix; a
+    missing Spend sheet or missing Platform/Market/Brand never fails the
+    whole table. Rows missing a required field (account/start/end/budget)
+    are returned separately as "skipped", never silently included or
+    silently dropped. Spend rows for an account+platform not in Setup are
+    reported separately by detect_unplanned_spend."""
     as_of = as_of or (date.today() - timedelta(days=1))
-    setup_rows = normalize_setup(setup_df)
+    uploaded_rows = normalize_setup(setup_df)
+    setup_rows = merge_manual_rows(uploaded_rows, manual_rows or [])
     clean_spend = normalize_spend(spend_df)
 
-    rows = []
-    flags = []
+    rows, skipped, flags = [], [], []
     for s in setup_rows:
-        account_spend = _spend_for(clean_spend, s["account"], s["platform"])
+        missing = _missing_required_field(s)
+        if missing:
+            skipped.append({"account": s.get("account"), "platform": s.get("platform"),
+                             "market": s.get("market"), "source": s.get("source", "Uploaded"),
+                             "status": f"Skipped - missing {missing}"})
+            continue
+        account_spend = _spend_for(clean_spend, s["account"], s.get("platform"))
         row = compute_pacing_row(
-            s["account"], s["platform"], s["market"], s["brand"],
-            s["start_date"], s["end_date"], s["total_budget"], account_spend, as_of,
+            s["account"], s.get("platform"), s.get("market"), s.get("brand"), s["start_date"], s["end_date"],
+            s["total_budget"], account_spend, as_of,
+            manual_spend_till_date=s.get("manual_spend_till_date"), manual_daily_spend=s.get("manual_daily_spend"),
+            source=s.get("source", "Uploaded"),
         )
         rows.append(row)
-        if account_spend.empty and s["start_date"] is not None and s["end_date"] is not None:
-            flags.append({"account": s["account"], "platform": s["platform"],
-                          "flag": "no_spend_rows", "detail": "No spend rows found for this account+platform."})
+        if not row["spend_available"]:
+            flags.append({"account": s["account"], "platform": s.get("platform"), "flag": "no_spend_data",
+                          "detail": "No spend data available for this account+platform."})
 
-    return {"rows": rows, "flags": flags, "as_of": as_of}
+    return {"rows": rows, "skipped": skipped, "flags": flags, "as_of": as_of}
 
 
-def detect_unplanned_spend(setup_df: pd.DataFrame, spend_df: pd.DataFrame) -> list[dict]:
-    """Spend rows whose (account, platform) never appears in Setup at all —
-    a genuine 'we're spending money nobody planned for' finding, kept
-    separate from the main table rather than silently matched to the wrong
-    row or dropped."""
-    setup_rows = normalize_setup(setup_df)
-    planned_keys = {(_clean_key(s["account"]), _clean_key(s["platform"])) for s in setup_rows}
+def detect_unplanned_spend(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame | None,
+                            manual_rows: list[dict] | None = None) -> list[dict]:
+    """Spend rows whose account never appears in Setup (uploaded or manual)
+    at all — a genuine 'we're spending money nobody planned for' finding,
+    kept separate from the main table rather than silently matched to the
+    wrong row or dropped. Matched on account name only (not platform, which
+    is optional) so an account with no platform set in Setup still counts
+    as planned for any platform's spend."""
+    setup_rows = merge_manual_rows(normalize_setup(setup_df), manual_rows or [])
+    planned_accounts = {_clean_key(s["account"]) for s in setup_rows}
     clean_spend = normalize_spend(spend_df)
+    if clean_spend.empty:
+        return []
 
     unplanned = []
     seen = set()
     for _, r in clean_spend.iterrows():
-        key = (_clean_key(r["account"]), _clean_key(r["platform"]))
-        if key in planned_keys or key in seen:
+        akey = _clean_key(r["account"])
+        if akey in planned_accounts or akey in seen:
             continue
-        seen.add(key)
-        account_rows = clean_spend[
-            (clean_spend["account"].apply(_clean_key) == key[0])
-            & (clean_spend["platform"].apply(_clean_key) == key[1])
-        ]
+        seen.add(akey)
+        account_rows = clean_spend[clean_spend["account"].apply(_clean_key) == akey]
         unplanned.append({
-            "account": r["account"], "platform": r["platform"],
+            "account": r["account"], "platform": r.get("platform"),
             "market": r.get("market"), "total_spend": round(float(account_rows["cost"].sum()), 2),
             "day_count": len(account_rows), "finding": "Unplanned spend",
         })

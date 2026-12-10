@@ -67,21 +67,23 @@ CANONICAL_SCHEMAS = {
     # per account+platform (flight dates, budget), one spend row per
     # account+platform+day.
     "pacing_setup": {
-        "account": {"required": True, "aliases": ["account name", "account", "advertiser"]},
-        "platform": {"required": True, "aliases": ["platform", "channel", "dsp", "media"]},
-        "market": {"required": True, "aliases": ["market", "country", "region"]},
-        "brand": {"required": False, "aliases": ["brand"]},
+        "account": {"required": True, "aliases": [
+            "campaign", "campaign name", "account name", "account", "advertiser"]},
         "start_date": {"required": True, "aliases": ["start date", "flight start", "start"]},
         "end_date": {"required": True, "aliases": ["end date", "flight end", "end"]},
         "total_budget": {"required": True, "aliases": [
             "total budget", "budget", "flight budget", "booked budget"]},
+        "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
+        "market": {"required": False, "aliases": ["market", "country", "region"]},
+        "brand": {"required": False, "aliases": ["brand"]},
     },
     "pacing_spend": {
-        "market": {"required": False, "aliases": ["market", "country", "region"]},
         "day": {"required": True, "aliases": ["day", "date", "spend date"]},
-        "account": {"required": True, "aliases": ["account name", "account", "advertiser"]},
+        "account": {"required": True, "aliases": [
+            "campaign", "campaign name", "account name", "account", "advertiser"]},
         "cost": {"required": True, "aliases": ["cost", "spend", "amount spent", "daily spend"]},
-        "platform": {"required": True, "aliases": ["platform", "channel", "dsp", "media"]},
+        "market": {"required": False, "aliases": ["market", "country", "region"]},
+        "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
     },
 }
 

@@ -40,7 +40,7 @@ SEVERITY_COLOR = {
     "rejected": STATUS_CRITICAL,
     # Agency pacing agent statuses (specialists/agency_pacing.py)
     "overpacing": STATUS_CRITICAL, "underpacing": STATUS_WARNING, "on track": STATUS_GOOD,
-    "flight ended": STATUS_GOOD, "not started": STATUS_GOOD,
+    "flight ended": STATUS_GOOD, "not started": STATUS_GOOD, "live": STATUS_GOOD,
 }
 
 
@@ -760,16 +760,16 @@ with _tab_map[TAB_MONITOR]:
     st.caption(
         "An autonomous pacing agent, independent of the QA tab above — its own upload, its "
         "own deterministic formula (no LLM in any calculation), its own recommendations. "
-        "Upload a Setup sheet (one row per account+platform: budget, flight dates, market) "
-        "and a daily Spend sheet (one row per account+platform+day: cost) — one workbook or "
-        "two files, any column names, auto-detected by header. Anomaly detection below runs "
-        "on these real daily spend rows, not synthetic data."
+        "Only Campaign/Account name, Start Date, End Date, and Total Budget are required — "
+        "Platform, Market, Brand, a daily Spend sheet, and a tracker sheet are all optional. "
+        "Missing optional data is never zero-filled — it shows as \"-\" with a tooltip. "
+        "Works from an uploaded Setup (+ optional Spend) sheet, manual entry below, or both."
     )
 
     pa_col1, pa_col2 = st.columns(2)
     with pa_col1:
         pacing_primary_upload = st.file_uploader(
-            "Agency tracker (Setup + Spend, one workbook — or Setup alone)",
+            "Agency tracker (Setup + Spend, one workbook — or Setup alone, optional)",
             type=EXCEL_TYPES, key="pacing_primary_upload")
     with pa_col2:
         pacing_secondary_upload = st.file_uploader(
@@ -780,9 +780,9 @@ with _tab_map[TAB_MONITOR]:
         "Reporting date (\"as of\") — defaults to yesterday", value=date.today() - timedelta(days=1),
         key="pacing_as_of")
 
-    if pacing_primary_upload is None:
-        st.info("Upload an agency tracker workbook (or Setup + Spend files) to run the pacing agent.")
-    else:
+    classified = None
+    setup_canonical, spend_canonical, tracker_df = None, None, None
+    if pacing_primary_upload is not None:
         source = agency_pacing.ExcelPacingSource(
             pacing_primary_upload.getvalue(), pacing_primary_upload.name,
             pacing_secondary_upload.getvalue() if pacing_secondary_upload is not None else None,
@@ -795,7 +795,8 @@ with _tab_map[TAB_MONITOR]:
             spend_mapping, spend_canonical = agency_pacing.map_spend(classified["spend"])
 
             if classified["setup"] is None:
-                st.error("Could not find a Setup sheet (needs Account/Platform/Market/Start/End/Budget columns).")
+                st.warning("Could not find a Setup sheet in the upload (needs at least Campaign/Start/End/Budget "
+                           "columns) — you can still add campaigns manually below.")
             elif setup_canonical is None:
                 st.markdown("**Setup sheet column mapping** (unsure about some required fields — confirm below):")
                 setup_mapping = _mapping_editor("pacing_setup", classified["setup"], "pacing-setup")
@@ -803,7 +804,7 @@ with _tab_map[TAB_MONITOR]:
                                     if not any(m["required"] and not m["matched_column"] for m in setup_mapping)
                                     else None)
             if classified["spend"] is None:
-                st.error("Could not find a Spend sheet (needs Account/Platform/Day/Cost columns).")
+                st.caption("ℹ️ No Spend sheet found in the upload — pacing will be computed from dates/budget only.")
             elif spend_canonical is None:
                 st.markdown("**Spend sheet column mapping** (unsure about some required fields — confirm below):")
                 spend_mapping = _mapping_editor("pacing_spend", classified["spend"], "pacing-spend")
@@ -812,61 +813,129 @@ with _tab_map[TAB_MONITOR]:
                                     else None)
 
             if classified["tracker"] is not None:
+                tracker_df = classified["tracker"]["dataframe"]
                 st.caption(f"ℹ️ Also found a pre-calculated tracker sheet ('{classified['tracker']['sheet_used']}') "
                            "— see the Evaluation tab for an agent-vs-tracker comparison.")
 
-            if setup_canonical is not None and spend_canonical is not None:
-                if st.button("▶️ Run pacing agent", type="primary"):
-                    def _run_agent():
-                        result = agency_pacing.compute_pacing_table(setup_canonical, spend_canonical, as_of=pacing_as_of)
-                        result["unplanned"] = agency_pacing.detect_unplanned_spend(setup_canonical, spend_canonical)
-                        result["market_summary"] = agency_pacing.compute_market_summary(result["rows"])
-                        result["recommendations"] = agency_pacing.build_recommendations(result["rows"])
-                        result["anomalies"] = agency_pacing.detect_spend_anomalies(spend_canonical)
-                        if classified["tracker"] is not None:
-                            tracker_mapped = classified["tracker"]["dataframe"]
-                            result["tracker_validation"] = agency_pacing.validate_against_tracker(
-                                tracker_mapped, result["rows"])
-                        else:
-                            result["tracker_validation"] = None
-                        return result
+    st.markdown(
+        f"**Built with:** setup {'✅' if setup_canonical is not None else '❌'} / "
+        f"spend {'✅' if spend_canonical is not None else '❌'} / "
+        f"tracker {'✅' if tracker_df is not None else '❌'}"
+    )
 
-                    with st.spinner("Computing pacing, recommendations, and anomaly detection..."):
-                        outcome = _run_safely(_run_agent, friendly="Could not run the pacing agent.")
-                    if outcome is not None:
-                        st.session_state["pacing_agent_result"] = outcome
-                        st.session_state["last_execution_path"] = "local tools (direct, deterministic pacing agent)"
+    with st.expander("➕ Add campaigns manually", expanded=False):
+        st.caption("Campaign, Start Date, End Date, and Total Budget are required (*). Manual rows merge with "
+                   "any uploaded rows — a manual row wins over an uploaded row with the same Campaign + Platform.")
+        manual_editor_df = st.data_editor(
+            st.session_state.get("pacing_manual_df", pd.DataFrame(columns=[
+                "Campaign*", "Start Date*", "End Date*", "Total Budget*",
+                "Platform", "Spend till date", "Daily Spend",
+            ])),
+            num_rows="dynamic", use_container_width=True, key="pacing_manual_editor",
+            column_config={
+                "Start Date*": st.column_config.DateColumn("Start Date*"),
+                "End Date*": st.column_config.DateColumn("End Date*"),
+                "Total Budget*": st.column_config.NumberColumn("Total Budget*"),
+                "Spend till date": st.column_config.NumberColumn("Spend till date"),
+                "Daily Spend": st.column_config.NumberColumn("Daily Spend"),
+            },
+        )
+        st.session_state["pacing_manual_df"] = manual_editor_df
 
-        if "pacing_agent_result" in st.session_state:
-            result = st.session_state["pacing_agent_result"]
-            rows = result["rows"]
+    manual_valid, manual_errors = [], []
+    if not manual_editor_df.empty:
+        manual_raw = manual_editor_df.rename(columns={
+            "Campaign*": "Campaign", "Start Date*": "Start Date", "End Date*": "End Date",
+            "Total Budget*": "Total Budget",
+        }).to_dict("records")
+        manual_raw = [r for r in manual_raw if any(v not in (None, "") for v in r.values())]
+        manual_valid, manual_errors = agency_pacing.validate_manual_rows(manual_raw)
+        if manual_errors:
+            for e in manual_errors:
+                st.error(f"Manual row {e['row_index'] + 1} ({e['account'] or 'no name'}): " + "; ".join(e["errors"]))
 
-            st.divider()
-            st.subheader(f"📊 Pacing — as of {result['as_of']}")
+    can_run = setup_canonical is not None or manual_valid
+    run_clicked = st.button("▶️ Run pacing", type="primary", disabled=not can_run)
+    if not can_run:
+        st.info("Upload a Setup sheet or add at least one valid manual campaign above to run the pacing agent.")
 
+    if run_clicked:
+        def _run_agent():
+            result = agency_pacing.compute_pacing_table(
+                setup_canonical, spend_canonical, as_of=pacing_as_of, manual_rows=manual_valid)
+            result["unplanned"] = agency_pacing.detect_unplanned_spend(
+                setup_canonical, spend_canonical, manual_rows=manual_valid)
+            result["market_summary"] = agency_pacing.compute_market_summary(result["rows"])
+            result["recommendations"] = agency_pacing.build_recommendations(result["rows"])
+            result["anomalies"] = (agency_pacing.detect_spend_anomalies(spend_canonical)
+                                    if spend_canonical is not None else [])
+            result["tracker_validation"] = (
+                agency_pacing.validate_against_tracker(tracker_df, result["rows"])
+                if tracker_df is not None else None)
+            return result
+
+        with st.spinner("Computing pacing, recommendations, and anomaly detection..."):
+            outcome = _run_safely(_run_agent, friendly="Could not run the pacing agent.")
+        if outcome is not None:
+            if manual_valid:
+                _run_safely(
+                    real_governance.log_manual_pacing_entry, "copilot", "pacing-agent", manual_valid,
+                    friendly="Could not write the manual-entry audit log (pacing run itself succeeded).",
+                )
+            st.session_state["pacing_agent_result"] = outcome
+            st.session_state["last_execution_path"] = "local tools (direct, deterministic pacing agent)"
+
+    if "pacing_agent_result" in st.session_state:
+        result = st.session_state["pacing_agent_result"]
+        rows = result["rows"]
+
+        st.divider()
+        st.subheader(f"📊 Pacing — as of {result['as_of']}")
+
+        if result["skipped"]:
+            st.warning(f"{len(result['skipped'])} row(s) skipped — missing a required field:")
+            st.dataframe(pd.DataFrame(result["skipped"]), use_container_width=True, hide_index=True)
+
+        if not rows:
+            st.info("No rows to show — every input row was skipped above.")
+        else:
             table_df = pd.DataFrame(rows)[[
-                "date", "market", "platform", "account", "start_date", "end_date", "total_days", "days_passed",
-                "total_budget", "spend_till_date", "forecasted_spend", "avg_daily_budget_needed", "daily_spend",
-                "pacing", "budget_difference", "status", "projected_spend", "projected_over_under",
+                "market", "platform", "account", "source", "start_date", "end_date", "total_days", "days_passed",
+                "total_budget", "planned_daily_budget", "flight_status", "spend_till_date", "forecasted_spend",
+                "avg_daily_budget_needed", "daily_spend", "pacing", "budget_difference", "status",
+                "projected_spend", "projected_over_under",
             ]].rename(columns={
-                "date": "Date", "market": "Market", "platform": "Platform", "account": "Account",
+                "market": "Market", "platform": "Platform", "account": "Account", "source": "Source",
                 "start_date": "Start", "end_date": "End", "total_days": "Total Days", "days_passed": "Days Passed",
-                "total_budget": "Total Budget", "spend_till_date": "Spend till date",
+                "total_budget": "Total Budget", "planned_daily_budget": "Planned Daily Budget",
+                "flight_status": "Flight Status", "spend_till_date": "Spend till date",
                 "forecasted_spend": "Forecasted Spend", "avg_daily_budget_needed": "Avg Spend (Daily Budget)",
                 "daily_spend": "Daily Spend", "pacing": "Pacing", "budget_difference": "Budget Difference",
                 "status": "Status", "projected_spend": "Projected end-of-flight spend (extra)",
                 "projected_over_under": "Projected over/under vs budget (extra)",
             })
+            spend_dependent_cols = [
+                "Spend till date", "Forecasted Spend", "Avg Spend (Daily Budget)", "Daily Spend",
+                "Pacing", "Budget Difference", "Projected end-of-flight spend (extra)",
+                "Projected over/under vs budget (extra)",
+            ]
+            display_df = table_df.copy()
+            for col in spend_dependent_cols:
+                display_df[col] = display_df[col].apply(lambda v: "-" if v is None or pd.isna(v) else v)
 
             def _pacing_status_color(row):
                 color = severity_color(row["Status"].split(" - ")[0] if " - " in row["Status"] else row["Status"])
                 return [f"color: {color}; font-weight: 600" if col == "Status" else "" for col in row.index]
 
-            st.dataframe(table_df.style.apply(_pacing_status_color, axis=1), use_container_width=True, hide_index=True)
+            st.dataframe(
+                display_df.style.apply(_pacing_status_color, axis=1), use_container_width=True, hide_index=True,
+                column_config={c: st.column_config.Column(help="No spend data") for c in spend_dependent_cols},
+            )
 
-            if result["flags"]:
-                st.warning(f"{len(result['flags'])} account(s) in Setup had no matching Spend rows: " +
-                           ", ".join(f"{f['account']} / {f['platform']}" for f in result["flags"]))
+        if result["flags"]:
+            st.warning(f"{len(result['flags'])} account(s) have no spend data: " +
+                       ", ".join(f"{f['account']} / {f['platform'] or '-'}" for f in result["flags"]))
+        if rows:
             if result["unplanned"]:
                 st.error(f"⚠️ Unplanned spend — {len(result['unplanned'])} account+platform combination(s) in the "
                          "Spend sheet never appear in Setup:")
