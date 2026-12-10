@@ -2,8 +2,26 @@ from datetime import date, timedelta
 
 from db import get_conn
 
-BUDGET_PACE_THRESHOLD = 1.3  # flag if cumulative spend exceeds pace by 30%+
-TRACKING_CLICK_THRESHOLD = 50  # min clicks before "zero conversions" is suspicious
+# Fallback thresholds used only when no pacing doc has been uploaded.
+DEFAULT_BUDGET_PACE_THRESHOLD = 1.3  # flag if cumulative spend exceeds pace by 30%+
+DEFAULT_TRACKING_CLICK_THRESHOLD = 50  # min clicks before "zero conversions" is suspicious
+
+
+def _pacing_thresholds(conn) -> dict:
+    """Read thresholds from the uploaded pacing doc, falling back to Copilot
+    defaults for any metric that wasn't specified.
+    """
+    rules = conn.execute("SELECT * FROM pacing_rules").fetchdf().to_dict("records")
+    by_metric = {r["applies_to"]: r for r in rules}
+
+    budget_rule = by_metric.get("budget_pace")
+    tracking_rule = by_metric.get("tracking_gap")
+    return {
+        "budget_pace_threshold": budget_rule["threshold"] if budget_rule else DEFAULT_BUDGET_PACE_THRESHOLD,
+        "budget_pace_source": "Agreed rule" if budget_rule else "Copilot default",
+        "tracking_click_threshold": tracking_rule["threshold"] if tracking_rule else DEFAULT_TRACKING_CLICK_THRESHOLD,
+        "tracking_gap_source": "Agreed rule" if tracking_rule else "Copilot default",
+    }
 
 
 def replay_day(day_offset: int) -> dict:
@@ -18,6 +36,7 @@ def replay_day(day_offset: int) -> dict:
 
     start_date = plan["start_date"].min()
     target_date = start_date + timedelta(days=day_offset)
+    thresholds = _pacing_thresholds(conn)
 
     findings = []
     for _, li in plan.iterrows():
@@ -40,36 +59,41 @@ def replay_day(day_offset: int) -> dict:
         campaign_days = (li["end_date"] - li["start_date"]).days + 1
         expected_pace = li["planned_budget"] * (elapsed_days / campaign_days)
 
-        if expected_pace > 0 and cumulative > expected_pace * BUDGET_PACE_THRESHOLD:
+        if expected_pace > 0 and cumulative > expected_pace * thresholds["budget_pace_threshold"]:
             findings.append({
                 "line_item_id": line_item_id, "date": target_date,
                 "error_type": "budget_pacing", "severity": "high",
+                "source": thresholds["budget_pace_source"],
                 "description": (f"Cumulative spend ${cumulative:,.0f} is "
                                  f"{cumulative / expected_pace:.1f}x expected pace "
-                                 f"(${expected_pace:,.0f}) through day {elapsed_days}"),
+                                 f"(${expected_pace:,.0f}) through day {elapsed_days}, "
+                                 f"exceeding the {thresholds['budget_pace_threshold']}x threshold"),
             })
 
         if day_row["actual_geo"] != li["planned_geo"]:
             findings.append({
                 "line_item_id": line_item_id, "date": target_date,
                 "error_type": "targeting_mismatch", "severity": "high",
+                "source": "Direct MP vs DSP export match (stable ID)",
                 "description": (f"Live targeting geo '{day_row['actual_geo']}' does not match "
                                  f"planned geo '{li['planned_geo']}'"),
             })
 
-        if day_row["clicks"] >= TRACKING_CLICK_THRESHOLD and day_row["conversions"] == 0:
+        if day_row["clicks"] >= thresholds["tracking_click_threshold"] and day_row["conversions"] == 0:
             findings.append({
                 "line_item_id": line_item_id, "date": target_date,
                 "error_type": "tracking_gap", "severity": "medium",
+                "source": thresholds["tracking_gap_source"],
                 "description": (f"{day_row['clicks']} clicks recorded with 0 conversions — "
-                                 f"conversion tracking likely not firing"),
+                                 f"conversion tracking likely not firing "
+                                 f"(threshold: {thresholds['tracking_click_threshold']} clicks)"),
             })
 
     for f in findings:
         conn.execute(
-            "INSERT INTO findings (line_item_id, date, error_type, severity, description) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [f["line_item_id"], f["date"], f["error_type"], f["severity"], f["description"]],
+            "INSERT INTO findings (line_item_id, date, error_type, severity, source, description) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [f["line_item_id"], f["date"], f["error_type"], f["severity"], f["source"], f["description"]],
         )
     conn.close()
 

@@ -42,6 +42,54 @@ def init_schema():
         )
     """)
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS qa_checklist (
+            rule_id VARCHAR PRIMARY KEY,
+            field VARCHAR,
+            compare_field VARCHAR,
+            check_type VARCHAR,
+            param VARCHAR,
+            severity VARCHAR,
+            description VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pacing_rules (
+            metric_id VARCHAR PRIMARY KEY,
+            metric_name VARCHAR,
+            applies_to VARCHAR,
+            threshold DOUBLE,
+            comparison VARCHAR,
+            severity VARCHAR,
+            description VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS provided_mp_dsp_match (
+            mp_row_id VARCHAR,
+            media VARCHAR,
+            format VARCHAR,
+            planned_budget DOUBLE,
+            io_id BIGINT,
+            confidence DOUBLE,
+            method VARCHAR
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS provided_qa_findings (
+            rule_id INTEGER,
+            level VARCHAR,
+            description VARCHAR,
+            status VARCHAR,
+            expected VARCHAR,
+            actual VARCHAR,
+            evidence VARCHAR,
+            source VARCHAR,
+            mp_row_id VARCHAR,
+            io_id BIGINT,
+            match_confidence DOUBLE
+        )
+    """)
+    conn.execute("""
         CREATE SEQUENCE IF NOT EXISTS findings_seq START 1
     """)
     conn.execute("""
@@ -51,6 +99,7 @@ def init_schema():
             date DATE,
             error_type VARCHAR,
             severity VARCHAR,
+            source VARCHAR,
             description VARCHAR,
             detected_at TIMESTAMP DEFAULT current_timestamp
         )
@@ -73,7 +122,8 @@ def init_schema():
 
 def reset_schema():
     conn = get_conn()
-    for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue"]:
+    for t in ["media_plan", "daily_performance", "ground_truth_errors", "findings", "approval_queue",
+              "qa_checklist", "pacing_rules", "provided_mp_dsp_match", "provided_qa_findings"]:
         conn.execute(f"DROP TABLE IF EXISTS {t}")
     conn.execute("DROP SEQUENCE IF EXISTS findings_seq")
     conn.execute("DROP SEQUENCE IF EXISTS queue_seq")

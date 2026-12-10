@@ -6,7 +6,7 @@ tools directly.
 from strands import Agent, tool
 
 from model.load import load_model
-from specialists import qa, monitoring, governance, evaluation
+from specialists import qa, monitoring, governance, evaluation, provided_data
 from specialists.data_tools import generate_campaign_data, get_dashboard_snapshot
 
 
@@ -14,20 +14,36 @@ from specialists.data_tools import generate_campaign_data, get_dashboard_snapsho
 
 @tool
 def qa_check_media_plan() -> dict:
-    """Run structural validation checks on the currently loaded media plan."""
+    """Run structural validation checks on the currently loaded (synthetic) media plan."""
     return qa.run_pre_launch_qa()
+
+
+@tool
+def qa_check_provided_files() -> dict:
+    """Ingest the real client files in agentcore/data/provided/ (media plan,
+    DSP SDF export, QA checklist, pacing doc), match every media plan line to
+    a DSP insertion order with a confidence score and method a human can
+    verify, then run the real 48-rule QA checklist against every matched
+    pair. Persists the match table and findings so they can be reviewed
+    later. Use this for the real client data, not the synthetic demo path.
+    """
+    return provided_data.ingest_provided_files()
 
 
 qa_agent = Agent(
     model=load_model(),
     system_prompt=(
         "You are the Pre-Launch QA specialist for a campaign QA copilot. "
-        "Use qa_check_media_plan to validate the loaded media plan for setup "
-        "errors (bad budgets, bad dates, unknown geos, missing creatives) "
-        "before the campaign goes live. Summarize issues clearly, grouped by "
-        "line item, and state whether the plan is safe to launch."
+        "For the real client files, use qa_check_provided_files — it matches "
+        "media plan lines to DSP insertion orders (reporting match confidence "
+        "and method for human verification) and runs the real QA checklist, "
+        "honestly reporting 'cant_check' wherever a rule has no supporting "
+        "data in either file. For the synthetic demo path, use "
+        "qa_check_media_plan instead. Summarize issues clearly, grouped by "
+        "line item, always show match confidence next to any finding derived "
+        "from a match, and state whether the plan is safe to launch."
     ),
-    tools=[qa_check_media_plan],
+    tools=[qa_check_media_plan, qa_check_provided_files],
 )
 
 

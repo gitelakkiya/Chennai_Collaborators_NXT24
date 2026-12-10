@@ -29,6 +29,31 @@ DAILY_PERFORMANCE_COLUMNS = {
     "live_creative_id": "string",
 }
 
+# QA checklist: one row per agreed rule. check_type is one of:
+#   not_null, positive_number, in_set (param = "|"-separated allowed values),
+#   date_order (field=start_date, compare_field=end_date),
+#   matches_dsp (field=media_plan column, compare_field=matching daily_performance
+#   column; compared on the stable line_item_id for the campaign's first day)
+QA_CHECKLIST_COLUMNS = {
+    "rule_id": "string",
+    "field": "string",
+    "check_type": "string",
+    "severity": "string",
+    "description": "string",
+}
+
+# Pacing doc: one row per monitored metric. applies_to is one of:
+#   budget_pace (threshold = multiple of expected pace that triggers a finding),
+#   tracking_gap (threshold = min clicks before zero conversions is suspicious)
+PACING_RULES_COLUMNS = {
+    "metric_id": "string",
+    "metric_name": "string",
+    "applies_to": "string",
+    "threshold": "numeric",
+    "severity": "string",
+    "description": "string",
+}
+
 
 def _check_columns(df: pd.DataFrame, expected: dict) -> list[dict]:
     issues = []
@@ -142,3 +167,65 @@ def load_daily_performance_csv(df: pd.DataFrame) -> dict:
         )
     conn.close()
     return {"status": "loaded", "rows": len(clean)}
+
+
+def validate_qa_checklist_csv(df: pd.DataFrame) -> dict:
+    """Check an uploaded QA checklist CSV's shape before loading it."""
+    issues = _check_columns(df, QA_CHECKLIST_COLUMNS)
+    if not issues and "rule_id" in df.columns:
+        dupes = df["rule_id"][df["rule_id"].duplicated()].unique().tolist()
+        if dupes:
+            issues.append({
+                "issue": "duplicate_rule_id",
+                "detail": f"Duplicate rule_id value(s): {', '.join(map(str, dupes))}",
+            })
+    return {"status": "ok" if not issues else "issues_found", "rows": len(df), "issues": issues}
+
+
+def load_qa_checklist_csv(df: pd.DataFrame) -> dict:
+    """Validate, then load an uploaded QA checklist CSV, replacing any existing checklist."""
+    result = validate_qa_checklist_csv(df)
+    if result["status"] != "ok":
+        return result
+
+    conn = get_conn()
+    conn.execute("DELETE FROM qa_checklist")
+    for _, r in df.iterrows():
+        conn.execute(
+            "INSERT INTO qa_checklist VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [r["rule_id"], r["field"], r.get("compare_field") or None, r["check_type"],
+             r.get("param") or None, r["severity"], r["description"]],
+        )
+    conn.close()
+    return {"status": "loaded", "rows": len(df)}
+
+
+def validate_pacing_doc_csv(df: pd.DataFrame) -> dict:
+    """Check an uploaded pacing doc CSV's shape before loading it."""
+    issues = _check_columns(df, PACING_RULES_COLUMNS)
+    if not issues and "metric_id" in df.columns:
+        dupes = df["metric_id"][df["metric_id"].duplicated()].unique().tolist()
+        if dupes:
+            issues.append({
+                "issue": "duplicate_metric_id",
+                "detail": f"Duplicate metric_id value(s): {', '.join(map(str, dupes))}",
+            })
+    return {"status": "ok" if not issues else "issues_found", "rows": len(df), "issues": issues}
+
+
+def load_pacing_doc_csv(df: pd.DataFrame) -> dict:
+    """Validate, then load an uploaded pacing doc CSV, replacing any existing pacing rules."""
+    result = validate_pacing_doc_csv(df)
+    if result["status"] != "ok":
+        return result
+
+    conn = get_conn()
+    conn.execute("DELETE FROM pacing_rules")
+    for _, r in df.iterrows():
+        conn.execute(
+            "INSERT INTO pacing_rules VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [r["metric_id"], r["metric_name"], r["applies_to"], float(r["threshold"]),
+             r.get("comparison") or None, r["severity"], r["description"]],
+        )
+    conn.close()
+    return {"status": "loaded", "rows": len(df)}

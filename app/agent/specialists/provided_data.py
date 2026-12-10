@@ -1,0 +1,628 @@
+"""Phase 1: ingest the real files in agentcore/data/provided/, match media-plan
+lines to DSP (DV360 SDF) insertion orders with a transparent confidence score,
+and run the real QA checklist against whatever fields are actually available.
+
+This is deliberately separate from specialists/upload.py + specialists/qa.py,
+which operate on a clean, already-normalized CSV schema for the synthetic demo
+path. The real provided files are messy (see PROJECT_BRIEF.md inspection): the
+media plan has no stable ID at all, the SDF export is DV360's structural
+export (config only, no delivery numbers), and the checklist is 48 free-text
+"did you check X" prompts, not machine-readable predicates. Every function
+here is honest about what it can and can't resolve from the data it was
+given — "Can't check" is a first-class, expected result, not an error.
+"""
+import os
+import re
+from datetime import date
+
+import pandas as pd
+
+PROVIDED_DIR = os.path.join(
+    os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "provided"
+)
+
+MEDIA_PLAN_FILE = "Media brief SE_ClientA_Winter_OLV_2026_48_51_Test.xlsx"
+SDF_EXPORT_FILE = "Exported Output File - SDF 2026-12-09 21_22_18.xlsx"
+QA_CHECKLIST_FILE = "QA & Monitoring Rules, Expected Errors and Incidents.xlsx"
+
+MATCH_CONFIDENCE_THRESHOLD = 0.55  # below this, we report "no match" rather than guess
+
+
+# ---- Media plan -------------------------------------------------------------
+
+def load_media_plan() -> pd.DataFrame:
+    """Parse the 'Plan' sheet of the media brief. The sheet is not a clean
+    table: rows 0-10 are a metadata header block, row 11 is the real column
+    header, and rows below the last dated line item are a totals/fee footer.
+    We keep only rows that have both a parseable Start Date and a Media value
+    — that's what separates real line items from the header/footer noise.
+    """
+    path = os.path.join(PROVIDED_DIR, MEDIA_PLAN_FILE)
+    raw = pd.read_excel(path, sheet_name="Plan", header=None)
+    header_row = raw.iloc[11]
+    cols = [str(c).strip() if pd.notna(c) else f"col_{i}" for i, c in enumerate(header_row)]
+    body = raw.iloc[12:].copy()
+    body.columns = cols
+
+    body["Start Date"] = pd.to_datetime(body["Start Date"], errors="coerce")
+    body["End Date"] = pd.to_datetime(body["End Date"], errors="coerce")
+    body = body[body["Start Date"].notna() & body["Media"].notna()].copy()
+
+    out = pd.DataFrame({
+        "mp_row_id": [f"MP-row{i + 13}" for i in body.index],  # 1-based Excel row, for evidence
+        "media": body["Media"].astype(str).str.strip(),
+        "format": body["Format/Targeting"].astype(str).str.strip(),
+        "start_date": body["Start Date"].dt.date,
+        "end_date": body["End Date"].dt.date,
+        "purchase_type": body["Type of purchase"].astype(str).str.strip(),
+        "frequency_raw": body["Frequency/week"],
+        "net_cpm": pd.to_numeric(body["Net CPM"], errors="coerce"),
+        "planned_budget": pd.to_numeric(body["Total budget"], errors="coerce").fillna(0.0),
+    })
+    return out.reset_index(drop=True)
+
+
+# ---- DSP export (DV360 SDF) --------------------------------------------------
+
+def _parse_budget_segment(seg: str):
+    """Budget Segments look like '(250000.0; 11/23/2026; 12/20/2026; ; ;);' —
+    (amount; start; end; ...). Returns (amount, start_date, end_date) or
+    (None, None, None) if it can't be parsed.
+    """
+    if not isinstance(seg, str):
+        return None, None, None
+    m = re.search(r"\(([^;]+);\s*([^;]+);\s*([^;]+);", seg)
+    if not m:
+        return None, None, None
+    try:
+        amount = float(m.group(1).strip())
+    except ValueError:
+        amount = None
+    start = pd.to_datetime(m.group(2).strip(), errors="coerce")
+    end = pd.to_datetime(m.group(3).strip(), errors="coerce")
+    return amount, (start.date() if pd.notna(start) else None), (end.date() if pd.notna(end) else None)
+
+
+def load_dsp_export() -> dict:
+    """Parse the 4 SDF sheets into a joined view keyed by Io Id. The SDF is
+    DV360's structural/config export — it has no delivery or spend numbers;
+    those live in the pacing doc instead.
+    """
+    path = os.path.join(PROVIDED_DIR, SDF_EXPORT_FILE)
+    io = pd.read_excel(path, sheet_name="SDF-InsertionOrders.csv")
+    li = pd.read_excel(path, sheet_name="SDF-LineItems.csv")
+    ag = pd.read_excel(path, sheet_name="SDF-AdGroups.csv")
+    ads = pd.read_excel(path, sheet_name="SDF-AdGroupAds.csv")
+
+    budgets = io["Budget Segments"].apply(_parse_budget_segment)
+    io = io.copy()
+    io["budget"] = [b[0] for b in budgets]
+    io["flight_start"] = [b[1] for b in budgets]
+    io["flight_end"] = [b[2] for b in budgets]
+
+    return {"io": io, "li": li, "ag": ag, "ads": ads}
+
+
+# ---- QA checklist (48 rules, numbered as in the inspection report) ---------
+
+QA_CHECKLIST_RULES = [
+    {"rule_id": 1, "level": "Advertiser", "description": "Did you choose the correct advertiser?"},
+    {"rule_id": 2, "level": "Campaign", "description": "Did you check the Status?"},
+    {"rule_id": 3, "level": "Campaign", "description": "Updated the budget as per the media plan currency?"},
+    {"rule_id": 4, "level": "Campaign", "description": "Did you use the correct start date?"},
+    {"rule_id": 5, "level": "Campaign", "description": "Did you use the correct end date?"},
+    {"rule_id": 6, "level": "Campaign", "description": "Did you check if correct target location applied as per the brief?"},
+    {"rule_id": 7, "level": "Campaign", "description": "Frequency CAP checked?"},
+    {"rule_id": 8, "level": "Campaign", "description": "Are the correct brand safety settings applied on campaign level?"},
+    {"rule_id": 9, "level": "IO", "description": "Did you check the Status?"},
+    {"rule_id": 10, "level": "IO", "description": "Updated the budget as per the media plan currency?"},
+    {"rule_id": 11, "level": "IO", "description": "Did you check whether the budget type is Impressions or Currency?"},
+    {"rule_id": 12, "level": "IO", "description": "Have you verified the optimization settings?"},
+    {"rule_id": 13, "level": "IO", "description": "Have you verified the KPI settings?"},
+    {"rule_id": 14, "level": "IO", "description": "Did you check if the pacing (Even/Ahead) applied as per the media plan?"},
+    {"rule_id": 15, "level": "IO", "description": "Did you use the correct start date?"},
+    {"rule_id": 16, "level": "IO", "description": "Did you use the correct end date?"},
+    {"rule_id": 17, "level": "IO", "description": "Did you check if correct target location applied as per the brief?"},
+    {"rule_id": 18, "level": "IO", "description": "Did you check if the correct Age/Gender applied?"},
+    {"rule_id": 19, "level": "IO", "description": "Did you check the Frequency Cap (Fcap)?"},
+    {"rule_id": 20, "level": "IO", "description": "Did you use the correct Guaranteed/PMP deal targeting?"},
+    {"rule_id": 21, "level": "LineItem", "description": "Did you check the Status?"},
+    {"rule_id": 22, "level": "LineItem", "description": "Did you check if you have used correct inventory sources?"},
+    {"rule_id": 23, "level": "LineItem", "description": "Did you check if the pacing (Even/Ahead) applied as per the media plan?"},
+    {"rule_id": 24, "level": "LineItem", "description": "Did you check the Daily Budget?"},
+    {"rule_id": 25, "level": "LineItem", "description": "Did you check if correct target location applied as per the brief?"},
+    {"rule_id": 26, "level": "LineItem", "description": "Did you check if the correct Age/Gender/Language/keyword/Category applied?"},
+    {"rule_id": 27, "level": "LineItem", "description": "Did you check the Brand Safety settings?"},
+    {"rule_id": 28, "level": "LineItem", "description": "Did you check if the correct audience targeting applied?"},
+    {"rule_id": 29, "level": "LineItem", "description": "Did you use the correct start date?"},
+    {"rule_id": 30, "level": "LineItem", "description": "Did you use the correct end date?"},
+    {"rule_id": 31, "level": "LineItem", "description": "Did you check if the device targeting was correct?"},
+    {"rule_id": 32, "level": "LineItem", "description": "Did you check if the Avg. CPM was correct?"},
+    {"rule_id": 33, "level": "LineItem", "description": "Did you check the Day Parting settings, if applicable?"},
+    {"rule_id": 34, "level": "LineItem", "description": "Did you check the Floodlight settings - Post-View/Post-Click?"},
+    {"rule_id": 35, "level": "LineItem", "description": "Did you check the Floodlight settings - Pixel conversions/Attribution model?"},
+    {"rule_id": 36, "level": "LineItem", "description": "Did you validate the additional settings (Revenue Model/Partner Costs)?"},
+    {"rule_id": 37, "level": "LineItem", "description": "Did you validate that the correct Inventory Sources, Exchanges, and Deal IDs are used?"},
+    {"rule_id": 38, "level": "LineItem", "description": "Did you validate the bidding strategy?"},
+    {"rule_id": 39, "level": "LineItem", "description": "Did you verify the Apps & URL inclusion/exclusion settings?"},
+    {"rule_id": 40, "level": "LineItem", "description": "Did you check the creative assignment?"},
+    {"rule_id": 41, "level": "LineItem", "description": "Did you check the creative optimization settings?"},
+    {"rule_id": 42, "level": "LineItem", "description": "Did you validate the Audience Recency Targeting?"},
+    {"rule_id": 43, "level": "LineItem", "description": "Did you check if the frequency was correct?"},
+    {"rule_id": 44, "level": "LineItem", "description": "Did you check if the correct URLs assigned and no error in the landing page?"},
+    {"rule_id": 45, "level": "Ads", "description": "Did you check if the correct ads are assigned?"},
+    {"rule_id": 46, "level": "Ads", "description": "Did you check if the correct URLs assigned and no error in the landing page?"},
+    {"rule_id": 47, "level": "Ads", "description": "Did you check if the Ads Text/Description/Display URLs are correct?"},
+    {"rule_id": 48, "level": "Ads", "description": "Did you check if the correct AdFormat used?"},
+]
+
+
+def load_qa_checklist() -> pd.DataFrame:
+    """Return the real checklist's 48 rules (Advertiser/Campaign/IO/LineItem/Ads).
+    This file is included for completeness/traceability — the rules are hardcoded
+    above (numbered to match the inspection report) because the source sheet
+    stores them as a two-column, header-less level/checklist layout, not a
+    rule_id table.
+    """
+    return pd.DataFrame(QA_CHECKLIST_RULES)
+
+
+# ---- Matching: media plan line -> DSP insertion order -----------------------
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokens(*values) -> set:
+    out = set()
+    for v in values:
+        out |= set(_WORD_RE.findall(str(v).lower()))
+    return out
+
+
+def _score_pair(mp_row: pd.Series, io_row: pd.Series) -> tuple[float, list[str]]:
+    """Score one (media plan line, DSP insertion order) pair. Returns
+    (confidence 0-1, [human-readable reason per signal]) so a human reviewer
+    can see exactly why a match was proposed, not just a number.
+    """
+    reasons = []
+
+    mp_budget = mp_row["planned_budget"]
+    io_budget = io_row["budget"]
+    if mp_budget and io_budget:
+        diff_pct = abs(mp_budget - io_budget) / max(mp_budget, io_budget)
+        budget_score = max(0.0, 1 - diff_pct)
+        reasons.append(f"budget: MP {mp_budget:,.0f} vs DSP {io_budget:,.0f} (diff {diff_pct:.1%})")
+    else:
+        budget_score = 0.0
+        reasons.append("budget: not comparable (missing on one side)")
+
+    mp_tokens = _tokens(mp_row["media"], mp_row["format"])
+    io_tokens = _tokens(io_row["Name"])
+    overlap = mp_tokens & io_tokens
+    format_score = min(1.0, len(overlap) / max(1, len(mp_tokens)))
+    if overlap:
+        reasons.append(f"name keywords matched: {sorted(overlap)}")
+    else:
+        reasons.append("name keywords: no overlap with IO name")
+
+    mp_start, mp_end = mp_row["start_date"], mp_row["end_date"]
+    io_start, io_end = io_row["flight_start"], io_row["flight_end"]
+    if mp_start and mp_end and io_start and io_end:
+        if mp_start == io_start and mp_end == io_end:
+            date_score = 1.0
+            reasons.append(f"flight dates: exact match ({mp_start}→{mp_end})")
+        elif mp_start <= io_end and io_start <= mp_end:
+            date_score = 0.5
+            reasons.append(f"flight dates: overlap but not exact (MP {mp_start}→{mp_end}, DSP {io_start}→{io_end})")
+        else:
+            date_score = 0.0
+            reasons.append(f"flight dates: no overlap (MP {mp_start}→{mp_end}, DSP {io_start}→{io_end})")
+    else:
+        date_score = 0.0
+        reasons.append("flight dates: not comparable (missing on one side)")
+
+    confidence = 0.55 * budget_score + 0.30 * format_score + 0.15 * date_score
+    return confidence, reasons
+
+
+def match_media_plan_to_dsp(mp_df: pd.DataFrame, io_df: pd.DataFrame) -> pd.DataFrame:
+    """For every media plan line, find the best-matching DSP insertion order
+    (or none) and report the confidence + exact method, so a human can verify
+    every match before it's used for QA/pacing checks. $0-budget MP lines are
+    options the client never actually bought — they're reported as "not
+    purchased" and excluded from matching rather than scored as failures.
+    """
+    rows = []
+    for _, mp_row in mp_df.iterrows():
+        if not mp_row["planned_budget"] or mp_row["planned_budget"] <= 0:
+            rows.append({
+                "mp_row_id": mp_row["mp_row_id"],
+                "media": mp_row["media"],
+                "format": mp_row["format"],
+                "planned_budget": mp_row["planned_budget"],
+                "io_id": None,
+                "confidence": None,
+                "method": "Not purchased — media plan line has $0 planned budget, excluded from DSP matching",
+            })
+            continue
+
+        scored = []
+        for _, io_row in io_df.iterrows():
+            confidence, reasons = _score_pair(mp_row, io_row)
+            scored.append((confidence, io_row["Io Id"], reasons))
+        scored.sort(key=lambda t: t[0], reverse=True)
+
+        best_confidence, best_io_id, best_reasons = scored[0] if scored else (0.0, None, ["no DSP insertion orders available to compare"])
+
+        if best_confidence >= MATCH_CONFIDENCE_THRESHOLD:
+            rows.append({
+                "mp_row_id": mp_row["mp_row_id"],
+                "media": mp_row["media"],
+                "format": mp_row["format"],
+                "planned_budget": mp_row["planned_budget"],
+                "io_id": int(best_io_id),
+                "confidence": round(best_confidence, 3),
+                "method": "; ".join(best_reasons),
+            })
+        else:
+            rows.append({
+                "mp_row_id": mp_row["mp_row_id"],
+                "media": mp_row["media"],
+                "format": mp_row["format"],
+                "planned_budget": mp_row["planned_budget"],
+                "io_id": None,
+                "confidence": round(best_confidence, 3),
+                "method": (
+                    f"No DSP insertion order reached the {MATCH_CONFIDENCE_THRESHOLD:.0%} confidence "
+                    f"threshold. Best candidate (Io Id {best_io_id}, confidence {best_confidence:.0%}): "
+                    + "; ".join(best_reasons)
+                ) if best_io_id is not None else "; ".join(best_reasons),
+            })
+    out = pd.DataFrame(rows)
+    out["io_id"] = out["io_id"].astype("Int64")  # nullable int: keeps real Io Ids exact, None stays None
+    return out
+
+
+# ---- QA rule evaluation ------------------------------------------------------
+
+def _frequency_is_placeholder(raw) -> bool:
+    return isinstance(raw, str) and "write in frequency" in raw.lower()
+
+
+def _presence(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, float) and pd.isna(value):
+        return False
+    s = str(value).strip()
+    return s not in ("", "nan", "None")
+
+
+def _finding(rule: dict, status: str, expected, actual, evidence: str) -> dict:
+    return {
+        "rule_id": rule["rule_id"],
+        "level": rule["level"],
+        "description": rule["description"],
+        "status": status,  # pass | fail | cant_check
+        "expected": expected,
+        "actual": actual,
+        "evidence": evidence,
+        "source": "Agreed rule",  # every rule here comes from the real checklist file
+    }
+
+
+def evaluate_checklist_for_match(mp_row: dict, io_row: pd.Series | None,
+                                  li_row: pd.Series | None, ag_rows: pd.DataFrame,
+                                  ads_rows: pd.DataFrame) -> list[dict]:
+    """Evaluate all 48 checklist rules for one matched (media plan line, DSP
+    insertion order) pair. Unmapped rules return 'cant_check' with the
+    specific data gap, never a guess.
+    """
+    findings = []
+    evidence_io = f"SDF-InsertionOrders row for Io Id {io_row['Io Id']}" if io_row is not None else "no matched IO"
+    evidence_mp = f"Media brief, {mp_row['mp_row_id']}"
+
+    for rule in QA_CHECKLIST_RULES:
+        rid = rule["rule_id"]
+
+        if io_row is None:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             f"{evidence_mp}: no DSP insertion order matched above the confidence threshold"))
+            continue
+
+        # Advertiser
+        if rid == 1:
+            findings.append(_finding(rule, "cant_check", None, io_row["Name"],
+                             "Neither file has a structured advertiser field (only embedded in free-text naming)"))
+        # Campaign level — this SDF export has no Campaign-level sheet/columns
+        elif 2 <= rid <= 8:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "SDF export has no Campaign-level sheet in this file (only Campaign Id is present)"))
+        # IO level
+        elif rid == 9:
+            ok = str(io_row["Status"]).strip().lower() == "active"
+            findings.append(_finding(rule, "pass" if ok else "fail", "Active", io_row["Status"], evidence_io))
+        elif rid == 10:
+            mp_b, io_b = mp_row["planned_budget"], io_row["budget"]
+            ok = io_b is not None and abs(mp_b - io_b) < 1.0
+            findings.append(_finding(rule, "pass" if ok else "fail", mp_b, io_b,
+                             f"{evidence_mp} budget vs {evidence_io} Budget Segments"))
+        elif rid == 11:
+            ok = str(io_row["Budget Type"]).strip().lower() == "amount"
+            findings.append(_finding(rule, "pass" if ok else "fail", "Amount (currency)", io_row["Budget Type"],
+                             evidence_io + " — assumes client brief is currency-denominated, not impression-denominated"))
+        elif rid == 12:
+            ok = _presence(io_row.get("Kpi Type"))
+            findings.append(_finding(rule, "pass" if ok else "fail", "set", io_row.get("Kpi Type"), evidence_io))
+        elif rid == 13:
+            ok = _presence(io_row.get("Kpi Type")) and _presence(io_row.get("Kpi Value"))
+            findings.append(_finding(rule, "pass" if ok else "fail", "Kpi Type and Kpi Value both set",
+                             f"Kpi Type={io_row.get('Kpi Type')}, Kpi Value={io_row.get('Kpi Value')}", evidence_io))
+        elif rid == 14:
+            findings.append(_finding(rule, "cant_check", None, io_row.get("Pacing"),
+                             "Media plan has no pacing-style column (Even/Ahead) to compare against"))
+        elif rid == 15:
+            ok = mp_row["start_date"] == io_row["flight_start"]
+            findings.append(_finding(rule, "pass" if ok else "fail", mp_row["start_date"], io_row["flight_start"], evidence_io))
+        elif rid == 16:
+            ok = mp_row["end_date"] == io_row["flight_end"]
+            findings.append(_finding(rule, "pass" if ok else "fail", mp_row["end_date"], io_row["flight_end"], evidence_io))
+        elif rid == 17:
+            findings.append(_finding(rule, "cant_check", None, io_row.get("Geography Targeting - Include"),
+                             "Media brief does not specify a target location for this line"))
+        elif rid == 18:
+            findings.append(_finding(rule, "cant_check", None, io_row.get("Demographic Targeting Age"),
+                             "Media brief does not specify age/gender targeting for this line"))
+        elif rid == 19:
+            if _frequency_is_placeholder(mp_row.get("frequency_raw")):
+                findings.append(_finding(rule, "cant_check", None, io_row.get("Frequency Enabled"),
+                                 "Media brief's Frequency/week cell is the unfilled placeholder text 'write in frequency'"))
+            else:
+                ok = bool(io_row.get("Frequency Enabled"))
+                findings.append(_finding(rule, "pass" if ok else "fail", mp_row.get("frequency_raw"),
+                                 io_row.get("Frequency Enabled"), evidence_io))
+        elif rid == 20:
+            expected = mp_row.get("purchase_type")
+            actual = io_row.get("Io Subtype")
+            ok = _presence(expected) and _presence(actual) and str(expected).split()[0].lower() in str(actual).lower()
+            findings.append(_finding(rule, "pass" if ok else "cant_check", expected, actual,
+                             evidence_mp + " purchase type vs " + evidence_io + " Io Subtype"))
+
+        # LineItem level
+        elif rid in (21, 22, 27, 28, 36, 37, 38, 40):
+            if li_row is None:
+                findings.append(_finding(rule, "cant_check", None, None, "No matching LineItem row for this IO"))
+            elif rid == 21:
+                ok = str(li_row["Status"]).strip().lower() == "active"
+                findings.append(_finding(rule, "pass" if ok else "fail", "Active", li_row["Status"],
+                                 f"SDF-LineItems row for Line Item Id {li_row['Line Item Id']}"))
+            elif rid == 22:
+                ok = _presence(li_row.get("Inventory Source Targeting - Include")) or _presence(li_row.get("Inventory Source Targeting - Authorized Seller Options"))
+                findings.append(_finding(rule, "pass" if ok else "fail", "set",
+                                 li_row.get("Inventory Source Targeting - Include"), f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+            elif rid == 27:
+                ok = _presence(li_row.get("Brand Safety Sensitivity Setting"))
+                findings.append(_finding(rule, "pass" if ok else "fail", "set", li_row.get("Brand Safety Sensitivity Setting"),
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+            elif rid == 28:
+                ok = _presence(li_row.get("Audience Targeting - Include"))
+                findings.append(_finding(rule, "pass" if ok else "cant_check", None, li_row.get("Audience Targeting - Include"),
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']} — empty can be a valid 'no restriction' choice"))
+            elif rid == 36:
+                ok = _presence(li_row.get("Partner Revenue Model")) or _presence(li_row.get("Fees"))
+                findings.append(_finding(rule, "pass" if ok else "cant_check", "set",
+                                 f"Partner Revenue Model={li_row.get('Partner Revenue Model')}, Fees={li_row.get('Fees')}",
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+            elif rid == 37:
+                ok = _presence(li_row.get("Inventory Source Targeting - Include"))
+                findings.append(_finding(rule, "pass" if ok else "cant_check", "set",
+                                 li_row.get("Inventory Source Targeting - Include"), f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+            elif rid == 38:
+                ok = _presence(li_row.get("Bid Strategy Type"))
+                findings.append(_finding(rule, "pass" if ok else "fail", "set", li_row.get("Bid Strategy Type"),
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+            elif rid == 40:
+                has_assignment = _presence(li_row.get("Creative Assignments"))
+                ad_count = len(ads_rows) if ads_rows is not None else 0
+                ok = has_assignment or ad_count > 0
+                findings.append(_finding(rule, "pass" if ok else "fail", ">=1 creative assigned",
+                                 f"Creative Assignments={li_row.get('Creative Assignments')}, Ads sheet rows={ad_count}",
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']} + SDF-AdGroupAds"))
+        elif rid == 23:
+            findings.append(_finding(rule, "cant_check", None,
+                             li_row.get("Pacing") if li_row is not None else None,
+                             "Media plan has no pacing-style column (Even/Ahead) to compare against"))
+        elif rid == 24:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "Line item Budget Amount is empty in this export — budget is set at IO level, not per line item"))
+        elif rid == 25:
+            findings.append(_finding(rule, "cant_check", None,
+                             li_row.get("Geography Targeting - Include") if li_row is not None else None,
+                             "Media brief does not specify a target location for this line"))
+        elif rid == 26:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "Media brief does not specify age/gender/language/keyword/category targeting for this line"))
+        elif rid in (29, 30):
+            if li_row is None:
+                findings.append(_finding(rule, "cant_check", None, None, "No matching LineItem row for this IO"))
+            else:
+                raw = li_row["Start Date"] if rid == 29 else li_row["End Date"]
+                inherits = isinstance(raw, str) and "same as insertion order" in raw.lower()
+                findings.append(_finding(
+                    rule, "pass" if inherits else "cant_check",
+                    "Same as Insertion Order (inherits IO flight, already checked at IO level)", raw,
+                    f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+        elif rid == 31:
+            findings.append(_finding(rule, "cant_check", None,
+                             li_row.get("Device Targeting - Include") if li_row is not None else None,
+                             "Media brief does not specify device targeting for this line"))
+        elif rid == 32:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "No 'Avg CPM' field exists in the SDF config export — that requires realized delivery data, not setup config"))
+        elif rid == 33:
+            findings.append(_finding(rule, "cant_check", None,
+                             li_row.get("Daypart Targeting") if li_row is not None else None,
+                             "Media brief does not specify day-parting for this line"))
+        elif rid == 34:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "SDF export has no field distinguishing Post-View vs Post-Click Floodlight settings"))
+        elif rid == 35:
+            if li_row is None:
+                findings.append(_finding(rule, "cant_check", None, None, "No matching LineItem row for this IO"))
+            else:
+                ok = _presence(li_row.get("Conversion Floodlight Activity Ids")) and _presence(li_row.get("Primary Attribution Model Id"))
+                findings.append(_finding(rule, "pass" if ok else "fail", "set",
+                                 f"Floodlight Ids={li_row.get('Conversion Floodlight Activity Ids')}, "
+                                 f"Attribution Model={li_row.get('Primary Attribution Model Id')}",
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}"))
+        elif rid == 39:
+            findings.append(_finding(rule, "cant_check", None,
+                             li_row.get("App Targeting - Include") if li_row is not None else None,
+                             "Empty Apps/URL targeting is a valid 'no restriction' state, not inherently a failure — needs human judgment"))
+        elif rid == 41:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "No 'creative optimization' field exists in this SDF export"))
+        elif rid == 42:
+            findings.append(_finding(rule, "cant_check", None, None,
+                             "No 'Audience Recency Targeting' field exists in this SDF export"))
+        elif rid == 43:
+            if _frequency_is_placeholder(mp_row.get("frequency_raw")):
+                findings.append(_finding(rule, "cant_check", None,
+                                 li_row.get("Frequency Enabled") if li_row is not None else None,
+                                 "Media brief's Frequency/week cell is the unfilled placeholder text 'write in frequency'"))
+            else:
+                ok = li_row is not None and bool(li_row.get("Frequency Enabled"))
+                findings.append(_finding(rule, "pass" if ok else "fail", mp_row.get("frequency_raw"),
+                                 li_row.get("Frequency Enabled") if li_row is not None else None,
+                                 f"SDF-LineItems Line Item Id {li_row['Line Item Id']}" if li_row is not None else "no LineItem row"))
+        elif rid == 44:
+            urls = ads_rows["Landing Page URL"].dropna().tolist() if ads_rows is not None and not ads_rows.empty else []
+            ok = len(urls) > 0 and all(str(u).startswith("http") for u in urls)
+            findings.append(_finding(rule, "pass" if ok else "fail", ">=1 well-formed landing page URL",
+                             urls, "SDF-AdGroupAds Landing Page URL for ads under this line item"))
+
+        # Ads level
+        elif rid == 45:
+            ok = ads_rows is not None and len(ads_rows) > 0
+            findings.append(_finding(rule, "pass" if ok else "fail", ">=1 ad assigned",
+                             len(ads_rows) if ads_rows is not None else 0, "SDF-AdGroupAds rows for this line item's ad group(s)"))
+        elif rid == 46:
+            urls = ads_rows["Landing Page URL"].dropna().tolist() if ads_rows is not None and not ads_rows.empty else []
+            ok = len(urls) > 0 and all(str(u).startswith("http") for u in urls)
+            findings.append(_finding(rule, "pass" if ok else "fail", ">=1 well-formed landing page URL",
+                             urls, "SDF-AdGroupAds Landing Page URL"))
+        elif rid == 47:
+            if ads_rows is None or ads_rows.empty:
+                findings.append(_finding(rule, "fail", "Headline/Description set", None, "SDF-AdGroupAds — no ad rows"))
+            else:
+                ok = ads_rows[["Headline", "Description 1"]].notna().any(axis=None)
+                findings.append(_finding(rule, "pass" if ok else "cant_check", "Headline or Description set",
+                                 ads_rows[["Headline", "Description 1"]].to_dict("records"), "SDF-AdGroupAds"))
+        elif rid == 48:
+            if ag_rows is None or ag_rows.empty:
+                findings.append(_finding(rule, "cant_check", None, None, "No SDF-AdGroups row for this line item"))
+            else:
+                expected_fmt = mp_row.get("format")
+                actual_fmts = ag_rows["Video Ad Format"].dropna().tolist()
+                expected_tokens = _tokens(expected_fmt)
+                ok = any(expected_tokens & _tokens(fmt) for fmt in actual_fmts) if actual_fmts else False
+                findings.append(_finding(rule, "pass" if ok else "fail", expected_fmt, actual_fmts,
+                                 f"{evidence_mp} Format/Targeting vs SDF-AdGroups Video Ad Format"))
+
+    return findings
+
+
+def run_provided_pre_launch_qa() -> dict:
+    """Phase 1 entry point: ingest all 4 provided files, match every media
+    plan line to a DSP insertion order (with confidence + method for human
+    verification), then run the real 48-rule QA checklist against every
+    matched pair. Unmatched/unpurchased lines are reported, never silently
+    dropped.
+    """
+    mp_df = load_media_plan()
+    dsp = load_dsp_export()
+    io_df, li_df, ag_df, ads_df = dsp["io"], dsp["li"], dsp["ag"], dsp["ads"]
+    match_df = match_media_plan_to_dsp(mp_df, io_df)
+
+    all_findings = []
+    for _, match in match_df.iterrows():
+        mp_row = mp_df[mp_df["mp_row_id"] == match["mp_row_id"]].iloc[0].to_dict()
+        if pd.isna(match["io_id"]):
+            # Still represent every rule as "Can't check" for full checklist coverage,
+            # unless this line was never purchased (not a QA target at all).
+            if "Not purchased" in match["method"]:
+                continue
+            io_row = None
+            li_row = None
+            ag_rows = pd.DataFrame()
+            ads_rows = pd.DataFrame()
+        else:
+            io_row = io_df[io_df["Io Id"] == match["io_id"]].iloc[0]
+            li_matches = li_df[li_df["Io Id"] == match["io_id"]]
+            li_row = li_matches.iloc[0] if not li_matches.empty else None
+            ag_rows = ag_df[ag_df["Line Item Id"] == li_row["Line Item Id"]] if li_row is not None else pd.DataFrame()
+            ads_rows = ads_df[ads_df["Ad Group Id"].isin(ag_rows["Ad Group Id"])] if not ag_rows.empty else pd.DataFrame()
+
+        findings = evaluate_checklist_for_match(mp_row, io_row, li_row, ag_rows, ads_rows)
+        for f in findings:
+            f["mp_row_id"] = match["mp_row_id"]
+            f["io_id"] = match["io_id"]
+            f["match_confidence"] = match["confidence"]
+        all_findings.extend(findings)
+
+    return {
+        "status": "ok",
+        "media_plan_lines": len(mp_df),
+        "media_plan_lines_purchased": int((mp_df["planned_budget"] > 0).sum()),
+        "dsp_insertion_orders": len(io_df),
+        "matches": match_df.to_dict("records"),
+        "findings": all_findings,
+        "findings_by_status": pd.Series([f["status"] for f in all_findings]).value_counts().to_dict() if all_findings else {},
+        "as_of": date.today().isoformat(),
+    }
+
+
+def ingest_provided_files() -> dict:
+    """Run the Phase 1 pipeline and persist the match table + QA findings to
+    DuckDB, replacing any previous ingestion. This is the function exposed to
+    the agent/dashboard — run_provided_pre_launch_qa() itself is pure and has
+    no DB side effects, so it stays easy to unit test.
+    """
+    from db import get_conn, init_schema
+
+    init_schema()
+    result = run_provided_pre_launch_qa()
+
+    conn = get_conn()
+    conn.execute("DELETE FROM provided_mp_dsp_match")
+    conn.execute("DELETE FROM provided_qa_findings")
+
+    for m in result["matches"]:
+        conn.execute(
+            "INSERT INTO provided_mp_dsp_match VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [m["mp_row_id"], m["media"], m["format"], float(m["planned_budget"]),
+             int(m["io_id"]) if pd.notna(m["io_id"]) else None,
+             float(m["confidence"]) if pd.notna(m["confidence"]) else None, m["method"]],
+        )
+    for f in result["findings"]:
+        conn.execute(
+            "INSERT INTO provided_qa_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [f["rule_id"], f["level"], f["description"], f["status"],
+             str(f["expected"]) if f["expected"] is not None else None,
+             str(f["actual"]) if f["actual"] is not None else None,
+             f["evidence"], f["source"], f["mp_row_id"],
+             int(f["io_id"]) if pd.notna(f["io_id"]) else None,
+             float(f["match_confidence"]) if pd.notna(f["match_confidence"]) else None],
+        )
+    conn.close()
+
+    return {
+        "status": "ok",
+        "media_plan_lines": result["media_plan_lines"],
+        "media_plan_lines_purchased": result["media_plan_lines_purchased"],
+        "dsp_insertion_orders": result["dsp_insertion_orders"],
+        "matches_saved": len(result["matches"]),
+        "findings_saved": len(result["findings"]),
+        "findings_by_status": result["findings_by_status"],
+        "as_of": result["as_of"],
+    }

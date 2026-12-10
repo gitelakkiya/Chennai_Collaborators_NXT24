@@ -11,7 +11,7 @@ import pandas as pd
 
 from db import get_conn, init_schema
 import synthetic_data
-from specialists import qa, monitoring, governance, evaluation, upload
+from specialists import qa, monitoring, governance, evaluation, upload, provided_data
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
 COLOR_BUDGET = "#f47230"      # orange
@@ -33,6 +33,13 @@ init_schema()
 def has_plan() -> bool:
     conn = get_conn()
     n = conn.execute("SELECT COUNT(*) AS n FROM media_plan").fetchdf().iloc[0]["n"]
+    conn.close()
+    return n > 0
+
+
+def has_real_data() -> bool:
+    conn = get_conn()
+    n = conn.execute("SELECT COUNT(*) AS n FROM provided_mp_dsp_match").fetchdf().iloc[0]["n"]
     conn.close()
     return n > 0
 
@@ -75,9 +82,9 @@ with st.sidebar:
         st.code(", ".join(upload.MEDIA_PLAN_COLUMNS.keys()))
 
     st.divider()
-    st.header("2. Daily performance")
+    st.header("2. DSP export (actual config + delivery)")
 
-    perf_file = st.file_uploader("Upload daily performance CSV", type="csv", key="perf_upload")
+    perf_file = st.file_uploader("Upload DSP export CSV", type="csv", key="perf_upload")
     if perf_file is not None:
         try:
             perf_df = pd.read_csv(perf_file)
@@ -89,10 +96,10 @@ with st.sidebar:
             check = upload.validate_daily_performance_csv(perf_df)
             if check["status"] == "ok":
                 st.success(f"File looks good — {check['rows']} row(s) ready to load.")
-                if st.button("Load this performance data", type="primary"):
+                if st.button("Load this DSP export", type="primary"):
                     result = upload.load_daily_performance_csv(perf_df)
                     if result["status"] == "loaded":
-                        st.success(f"Loaded {result['rows']} performance rows.")
+                        st.success(f"Loaded {result['rows']} DSP export rows.")
                         st.rerun()
                     else:
                         st.error(f"{len(result['issues'])} problem(s) found:")
@@ -101,8 +108,86 @@ with st.sidebar:
                 st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
                 st.dataframe(check["issues"], use_container_width=True)
 
-    with st.expander("Expected performance columns"):
+    with st.expander("Expected DSP export columns"):
         st.code(", ".join(upload.DAILY_PERFORMANCE_COLUMNS.keys()))
+
+    st.divider()
+    st.header("3. QA checklist")
+
+    checklist_file = st.file_uploader("Upload QA checklist CSV", type="csv", key="checklist_upload")
+    if checklist_file is not None:
+        try:
+            checklist_df = pd.read_csv(checklist_file)
+        except Exception as e:
+            st.error(f"Could not read CSV: {e}")
+            checklist_df = None
+
+        if checklist_df is not None:
+            check = upload.validate_qa_checklist_csv(checklist_df)
+            if check["status"] == "ok":
+                st.success(f"File looks good — {check['rows']} rule(s) ready to load.")
+                if st.button("Load this QA checklist", type="primary"):
+                    result = upload.load_qa_checklist_csv(checklist_df)
+                    st.success(f"Loaded {result['rows']} agreed QA rule(s).")
+                    st.rerun()
+            else:
+                st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
+                st.dataframe(check["issues"], use_container_width=True)
+
+    with st.expander("Expected QA checklist columns"):
+        st.code(", ".join(upload.QA_CHECKLIST_COLUMNS.keys()) + ", compare_field, param (optional)")
+        st.caption(
+            "check_type: not_null, positive_number, in_set (param = \"|\"-separated values), "
+            "date_order (compare_field = the later date column), matches_dsp (compare_field = "
+            "matching DSP export column)."
+        )
+
+    st.divider()
+    st.header("4. Pacing doc")
+
+    pacing_file = st.file_uploader("Upload pacing doc CSV", type="csv", key="pacing_upload")
+    if pacing_file is not None:
+        try:
+            pacing_df = pd.read_csv(pacing_file)
+        except Exception as e:
+            st.error(f"Could not read CSV: {e}")
+            pacing_df = None
+
+        if pacing_df is not None:
+            check = upload.validate_pacing_doc_csv(pacing_df)
+            if check["status"] == "ok":
+                st.success(f"File looks good — {check['rows']} metric(s) ready to load.")
+                if st.button("Load this pacing doc", type="primary"):
+                    result = upload.load_pacing_doc_csv(pacing_df)
+                    st.success(f"Loaded {result['rows']} agreed pacing rule(s).")
+                    st.rerun()
+            else:
+                st.error(f"{len(check['issues'])} problem(s) found — fix the file and re-upload:")
+                st.dataframe(check["issues"], use_container_width=True)
+
+    with st.expander("Expected pacing doc columns"):
+        st.code(", ".join(upload.PACING_RULES_COLUMNS.keys()) + ", comparison (optional)")
+        st.caption("applies_to: budget_pace (threshold = multiple of expected pace) or "
+                   "tracking_gap (threshold = min clicks before zero conversions is suspicious).")
+
+    st.divider()
+    st.header("0. Real client files (agentcore/data/provided/)")
+    st.caption(
+        "Loads the real media brief, DSP SDF export, and QA checklist already "
+        "on disk — matches media plan lines to DSP insertion orders with a "
+        "confidence score and method you can verify, then runs the real "
+        "checklist against every match."
+    )
+    if st.button("Ingest provided files", type="primary"):
+        with st.spinner("Matching media plan lines to DSP insertion orders..."):
+            st.session_state["ingest_result"] = provided_data.ingest_provided_files()
+        st.rerun()
+    if "ingest_result" in st.session_state:
+        r = st.session_state["ingest_result"]
+        st.success(
+            f"{r['media_plan_lines_purchased']} of {r['media_plan_lines']} media plan lines "
+            f"were actually purchased; matched against {r['dsp_insertion_orders']} DSP insertion order(s)."
+        )
 
     st.divider()
     st.header("Or: use sample data")
@@ -115,13 +200,70 @@ with st.sidebar:
         with st.expander("Injected ground-truth errors (for eval)"):
             st.json(st.session_state["last_summary"]["injected_ground_truth_errors"])
 
-if not has_plan():
-    st.info("No media plan loaded yet. Generate a sample campaign from the sidebar to get started.")
+if not has_plan() and not has_real_data():
+    st.info(
+        "No media plan loaded yet. Click \"Ingest provided files\" to use the real "
+        "client files, or generate a sample campaign from the sidebar."
+    )
     st.stop()
 
-tab_overview, tab_qa, tab_monitor, tab_governance, tab_eval, tab_chat = st.tabs(
-    ["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation", "Copilot Chat"]
-)
+tabs = ["Real Data QA"] if has_real_data() else []
+tabs += ["Overview", "Pre-Launch QA", "Daily Monitoring", "Governance Queue", "Evaluation", "Copilot Chat"]
+_tab_objs = st.tabs(tabs)
+_tab_map = dict(zip(tabs, _tab_objs))
+tab_overview = _tab_map["Overview"]
+tab_qa = _tab_map["Pre-Launch QA"]
+tab_monitor = _tab_map["Daily Monitoring"]
+tab_governance = _tab_map["Governance Queue"]
+tab_eval = _tab_map["Evaluation"]
+tab_chat = _tab_map["Copilot Chat"]
+
+# ---- Real Data QA (Phase 1) --------------------------------------------------
+if has_real_data():
+    with _tab_map["Real Data QA"]:
+        st.subheader("Media plan ↔ DSP insertion order matches")
+        st.caption(
+            "Every media plan line that was actually purchased ($0-budget options are "
+            "excluded), with the DSP insertion order it was matched to, a confidence "
+            "score, and the exact method used — verify before trusting any finding below."
+        )
+        conn = get_conn()
+        matches = conn.execute(
+            "SELECT * FROM provided_mp_dsp_match ORDER BY confidence DESC NULLS LAST"
+        ).fetchdf()
+        findings = conn.execute("SELECT * FROM provided_qa_findings").fetchdf()
+        conn.close()
+
+        def _confidence_color(row):
+            if pd.isna(row["confidence"]):
+                return [""] * len(row)
+            c = row["confidence"]
+            color = STATUS_GOOD if c >= 0.8 else (STATUS_WARNING if c >= 0.55 else STATUS_CRITICAL)
+            return [f"color: {color}" if col == "confidence" else "" for col in row.index]
+
+        st.dataframe(
+            matches.style.apply(_confidence_color, axis=1),
+            use_container_width=True,
+        )
+
+        st.subheader("QA checklist findings (48 rules, real checklist)")
+        status_counts = findings["status"].value_counts().reindex(
+            ["pass", "fail", "cant_check"], fill_value=0
+        )
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Pass", int(status_counts["pass"]))
+        c2.metric("Fail", int(status_counts["fail"]), delta_color="inverse")
+        c3.metric("Can't check", int(status_counts["cant_check"]))
+
+        status_filter = st.multiselect(
+            "Filter by status", ["pass", "fail", "cant_check"], default=["fail"]
+        )
+        shown = findings[findings["status"].isin(status_filter)] if status_filter else findings
+        st.dataframe(
+            shown[["rule_id", "level", "description", "status", "expected", "actual",
+                   "evidence", "source", "mp_row_id", "io_id", "match_confidence"]],
+            use_container_width=True,
+        )
 
 # ---- Overview ---------------------------------------------------------------
 with tab_overview:
