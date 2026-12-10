@@ -1,6 +1,6 @@
 # Progress — Campaign QA & Monitoring Copilot (NXT24 Challenge N11)
 
-Status as of Step 12 (fixed rule evaluation to use TrueView-specific SDF columns and the media brief's header metadata — real fails cut from 7 to 1 — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
+Status as of Step 13 (QA checklist and pacing sheet uploaders now accept XLSX/XLS/XLSM/CSV, parsed through the same parsers as the bundled files — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
 
 ## What's built and working
 
@@ -137,6 +137,14 @@ Fail counts above (7/8/6) are from before Step 12's rule-evaluation fix — see 
 | 43 | LineItem frequency cap | Can't check (both lines) | Can't check (both lines, unchanged) — the LineItem's own Frequency Enabled is genuinely 'False'; only the IO level (rule 19) has it set |
 | 48 | Correct ad format used | **Fail** (MP-row35 only) | **Fail** (MP-row35 only, unchanged) — "Bumper" vs. the ad group's actual "Responsive" Video Ad Format is a real mismatch |
 
+### Step 13 — Excel upload for the QA checklist and pacing sheet
+- **Ask**: the QA checklist and pacing doc uploaders only accepted CSV. Clarified via a follow-up question that this meant adding new "QA checklist (Excel)" / "Pacing sheet (Excel)" uploaders to the main Upload & Mapping tab — reusing the parsers that already read the bundled real workbooks, not the unrelated Sandbox tab's synthetic-schema CSV uploaders (left untouched) or the generic pipeline's machine-readable agreed-rules CSV uploader (also left untouched).
+- **New shared helper**: `generic_ingestion.load_all_sheets_raw(file_bytes, filename)` loads every sheet of a csv/xlsx/xls/xlsm file as a raw (`header=None`) DataFrame, keyed by sheet name — the building block both new parsers detect a header row and table from, since the real checklist's header sits on row 2 (index 1), not row 0.
+- **`provided_data.parse_qa_checklist_bytes`**: forward-fills the real "QA Check List" sheet's sparse `Levels` column against its `Checklists` column, auto-detecting which of the workbook's 3 sheets is the real table by header keywords ("level"/"check"/"description") — the other two sheets (`Monitoring Rules`, `Expected errors and incidents`) are free-text columns with no header match. `load_qa_checklist()` now calls this against the bundled file with `sheet_name="QA Check List"` explicit, reproducing the same 48-row structure that was previously hardcoded as a doc-only no-op (that function had zero callers before this). The checklist's free text is shown for traceability only — rule *evaluation* still exclusively dispatches on the hardcoded `QA_CHECKLIST_RULES` list, per the standing "rules still decide" requirement from Step 12.
+- **`pacing_engine.parse_pacing_doc_bytes`**: generalizes the existing `load_pacing_doc_spend()` (which hardcoded `sheet_name="Sweden"`) to accept arbitrary uploaded bytes, auto-detecting the pacing sheet by header keywords ("budget"/"spend"/"pacing"). **Found a real sheet-detection trap**: the bundled workbook's `Austria` sheet is an empty template whose header repeats "Pacing" more times than the real `Sweden` data sheet's header — a naive keyword-count-only scorer would wrongly pick the empty sheet. Fixed by requiring at least one real data row as a precondition for sheet candidacy, before ranking by keyword score. `run_pacing_check()` gained an optional `spend_by_io` override so an uploaded pacing doc's numbers actually change "Run full review"'s pacing output, not just a side display.
+- **Dashboard**: added an "Use an uploaded QA checklist / pacing sheet instead of the bundled copies" expander above "Run full review" in Upload & Mapping, with a shared `_resolve_uploaded_doc` helper: shows a sheet picker when detection is ambiguous, a clear error + bundled fallback on a structural mismatch, and an "Using bundled checklist/pacing sheet" caption when nothing is uploaded. Media plan/DSP export uploaders now explicitly list `xlsx, xls, xlsm, csv` instead of relying on Streamlit's unrestricted default.
+- **Tests** (`tests/test_excel_uploaders.py`, 14 new): uploading the bundled checklist/pacing workbooks through the new bytes-based parsers reproduces the bundled-file loaders' output exactly; sheet auto-detection skips the free-text checklist sheets and the empty `Austria` decoy; explicit-sheet-name, CSV, structural-mismatch, and genuine-tie-ambiguity cases are all covered; an end-to-end test confirms an uploaded pacing doc's spend actually changes `run_pacing_check`'s output. All 77 tests pass (was 64).
+
 ## What's committed
 
 | Commit | What |
@@ -158,6 +166,7 @@ Fail counts above (7/8/6) are from before Step 12's rule-evaluation fix — see 
 | `df28a9e` | Step 10: fix KeyError 'io_id' — auto-detect and route recognizable real-client layouts (DV360 SDF, media brief) to dedicated parsers, required-field block message, 0.7-confidence suggestion floor, budget-column alias preference, parity with Run full review |
 | `4fecb68` | Step 11: 12-scenario test matrix against the real provided files; route renamed-column media plans through the real 48-rule engine; fix 2 matching/data-gap bugs the matrix caught |
 | `06d5940` | Step 12: fix rule evaluation to use TrueView-specific SDF columns and the media brief's header metadata (rules 1, 14, 19, 22, 23, 25, 27, 38, 43) — real fails cut from 7 to 1 |
+| `cfc4899` | Step 13: XLSX/XLS/XLSM upload for the QA checklist and pacing sheet, parsed through the same bundled-file parsers with sheet auto-detection, picker, and fallback |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
