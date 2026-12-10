@@ -45,6 +45,68 @@ def severity_color(label: str) -> str:
 
 
 st.set_page_config(page_title="Campaign QA & Monitoring Copilot", layout="wide")
+
+# NXT24 brand palette for navigation tabs + primary actions (UI only, no logic
+# changes) — purple default/pressed, cyan for the active tab / hover states.
+st.markdown(
+    """
+    <style>
+    div[data-baseweb="tab-list"] {
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+    div[data-baseweb="tab-highlight"], div[data-baseweb="tab-border"] {
+        display: none;
+    }
+    button[data-baseweb="tab"] {
+        background-color: #6C6FD8;
+        color: #FFFFFF;
+        font-weight: bold;
+        padding: 8px 16px;
+        border-radius: 8px 8px 0 0;
+        border: none;
+    }
+    button[data-baseweb="tab"]:hover {
+        background-color: #8285E3;
+        color: #FFFFFF;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        background-color: #4FC3E8;
+        color: #0B1F33;
+    }
+    button[data-baseweb="tab"][aria-selected="true"]:hover {
+        background-color: #4FC3E8;
+        color: #0B1F33;
+    }
+    button[data-baseweb="tab"] p {
+        color: inherit;
+    }
+
+    div[data-testid="stButton"] button[kind="primary"],
+    div[data-testid="stFormSubmitButton"] button[kind="primary"] {
+        background-color: #6C6FD8;
+        border-color: #6C6FD8;
+        color: #FFFFFF;
+    }
+    div[data-testid="stButton"] button[kind="primary"]:hover,
+    div[data-testid="stFormSubmitButton"] button[kind="primary"]:hover {
+        background-color: #4FC3E8;
+        border-color: #4FC3E8;
+        color: #0B1F33;
+    }
+    div[data-testid="stButton"] button[kind="primary"]:focus,
+    div[data-testid="stFormSubmitButton"] button[kind="primary"]:focus,
+    button:focus, button:focus-visible,
+    input:focus, textarea:focus, select:focus {
+        box-shadow: 0 0 0 0.2rem rgba(108, 111, 216, 0.5) !important;
+        border-color: #6C6FD8 !important;
+        outline-color: #6C6FD8 !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 init_schema()
 
 
