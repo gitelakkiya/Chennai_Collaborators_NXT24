@@ -1,6 +1,6 @@
 # Progress — Campaign QA & Monitoring Copilot (NXT24 Challenge N11)
 
-Status as of Step 11 (12-scenario test matrix against the real provided files, renamed-column media plans now route through the real 48-rule engine too — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
+Status as of Step 12 (fixed rule evaluation to use TrueView-specific SDF columns and the media brief's header metadata — real fails cut from 7 to 1 — latest commit). See [PROJECT_BRIEF.md](PROJECT_BRIEF.md) for the full brief.
 
 ## What's built and working
 
@@ -103,6 +103,40 @@ Status as of Step 11 (12-scenario test matrix against the real provided files, r
 | 11 | Real MP + non-SDF DSP (no checklist applicable) | generic 6-check fallback, clearly labelled (not the 48-rule checklist) | ✅ pass |
 | 12 | Broken files: unmappable required column / empty file / wrong extension | clear error/block, never a crash | ✅ pass |
 
+Fail counts above (7/8/6) are from before Step 12's rule-evaluation fix — see that section for the current baseline (1 fail) and the updated scenario matrix.
+
+### Step 12 — Fix rule evaluation: TrueView-specific columns + media brief header metadata
+- **Ask**: the user inspected the raw files directly and found that several of the 7 "fails" from Steps 10-11 weren't real — the checklist was reading the wrong SDF columns for TrueView line items, and ignoring the media brief's own header block (Campaign Name, Client, Youtube Brand Safety, ...) that several rules need as an expected value.
+- **Root cause**: both real matched line items are `Type='TrueView'` in the SDF export. DV360 puts TrueView-specific settings in their own columns (`TrueView Inventory Source Targeting`, `TrueView Category Exclusions Targeting`, `TrueView Bid Strategy Type`, ...) — the generic LineItem columns the checklist was reading (`Inventory Source Targeting - Include`, `Brand Safety Sensitivity Setting`, `Bid Strategy Type`) are blank *by design* for a TrueView line, not a real gap. 3 of the 7 original fails (rules 22/27/38, on both matched lines) were this exact false positive.
+- **Fix — rules 22/27/38 branch on `Type == 'TrueView'`**: inventory source now reads `TrueView Inventory Source Targeting`; brand safety reads `TrueView Category Exclusions Targeting` (non-empty) + `Inventory Mode`, with the brief's `Youtube Brand Safety` header value ("Dentsu Standard") shown as the expected value; bid strategy reads `TrueView Bid Strategy Type` + the ad group's `Bid Cost` as evidence. The non-TrueView branch (untouched) still reads the original generic columns for any future line item that isn't TrueView.
+- **New `_parse_media_plan_header_metadata`**: reads the 'Plan' sheet's free-text header block at its fixed cell positions (Campaign Name=E2, Client=E5, 3rd party validation=H6, Audience Report=H7, Youtube Brand Safety=H8, Youtube Targeting=N6 — confirmed against the real file). `Client` (E5) is a formula referencing an external workbook link only resolvable inside the client's own Excel session; its cached value in this file is 0, so it's treated as not set rather than trusted. Carried via `DataFrame.attrs["header_metadata"]` (pandas' sanctioned side-channel for whole-plan metadata with no row to live in) so it reaches `evaluate_checklist_for_match` without threading a new parameter through every caller; a media plan that went through the generic mapper (no header block at all) simply gets `{}`, and every header-dependent rule below degrades to "Can't check".
+- **Rule 1 (advertiser)**: now compares the `<market>_<advertiser>_...` naming token (e.g. "ClientA") between the media plan's campaign name and the matched IO's name, instead of an unconditional "Can't check".
+- **Rule 25 (LineItem location)**: decodes the LineItem's `Geography Targeting - Include` geo-target id (2752 = Sweden, the only id these files use) and compares it against the market implied by the IO's `SE_...` naming prefix.
+- **Rules 14/23 (pacing) and 19/43 (frequency cap)**: the media brief genuinely has no pacing column and only an unfilled placeholder ("write in frequency") for frequency — there's really no plan value to compare against. Rather than a blanket "Can't check", these now show the IO/LineItem's own real, deliberately-set value (e.g. "5/Weeks", "Flight/Even") as a **pass** with "Set (no media-plan value to compare)" framing — the user's explicit "not a fail, not a gap" requirement. A genuinely unset value (e.g. a LineItem with no frequency cap at all) still reports "Can't check" — nothing invented where the data truly isn't there.
+- **Found in the course of this fix**: a latent bug where `bool(io_row.get("Frequency Enabled"))` was always `True`, since DV360 SDF booleans are the literal string `'False'`, not a real bool (`bool('False')` is `True` in Python). New `_truthy_flag()` parses the string correctly — this matters now that frequency enabled/disabled actually drives a pass/fail/gap distinction.
+- **Untouched per the ask**: campaign-level rules 2-8 (no Campaign-level sheet in this SDF export — a genuine data gap) and everything else (status, budget, flight dates, creative/ad rules, etc.).
+- **Tests updated**: `test_provided_data.py`, `test_generic_pipeline.py`, `test_idempotency_and_guardrails.py`, and 6 of the Step 11 scenario-matrix tests (1, 4, 5, 8, 9 — rewritten to mutate the TrueView-correct field, 10) to the new baseline. All 64 tests pass.
+
+| Metric | Before (Step 11) | After (Step 12) |
+|---|---|---|
+| Pass | 34 | 50 |
+| Fail | 7 | 1 |
+| Can't check | 103 | 93 |
+| Findings (unchanged) | 144 | 144 |
+
+| Rule | Description | Before | After |
+|---|---|---|---|
+| 1 | Correct advertiser? | Can't check (both lines) | Pass (both lines) — "ClientA" token matches |
+| 14 | IO pacing vs. media plan | Can't check (both lines) | Pass (both lines) — "Set (no media-plan pacing value to compare)", actual Flight/Even |
+| 19 | IO frequency cap | Can't check (both lines) | Pass (both lines) — "Set (no media-plan value to compare)", actual 5/Weeks or 3/Weeks |
+| 22 | LineItem inventory source | **Fail** (both lines) | Pass (both lines) — TrueView Inventory Source Targeting = "YouTube;" |
+| 23 | LineItem pacing vs. media plan | Can't check (both lines) | Pass (both lines) — actual Daily/EVEN |
+| 25 | LineItem target location | Can't check (both lines) | Pass (both lines) — geo id 2752 decodes to Sweden, matches "SE_" prefix |
+| 27 | LineItem brand safety | **Fail** (both lines) | Pass (both lines) — TrueView Category Exclusions Targeting is non-empty |
+| 38 | LineItem bid strategy | **Fail** (both lines) | Pass (both lines) — TrueView Bid Strategy Type = "Target CPM" |
+| 43 | LineItem frequency cap | Can't check (both lines) | Can't check (both lines, unchanged) — the LineItem's own Frequency Enabled is genuinely 'False'; only the IO level (rule 19) has it set |
+| 48 | Correct ad format used | **Fail** (MP-row35 only) | **Fail** (MP-row35 only, unchanged) — "Bumper" vs. the ad group's actual "Responsive" Video Ad Format is a real mismatch |
+
 ## What's committed
 
 | Commit | What |
@@ -123,6 +157,7 @@ Status as of Step 11 (12-scenario test matrix against the real provided files, r
 | `eac7b37` | Record Step 9 commit hash in PROGRESS.md |
 | `df28a9e` | Step 10: fix KeyError 'io_id' — auto-detect and route recognizable real-client layouts (DV360 SDF, media brief) to dedicated parsers, required-field block message, 0.7-confidence suggestion floor, budget-column alias preference, parity with Run full review |
 | `4fecb68` | Step 11: 12-scenario test matrix against the real provided files; route renamed-column media plans through the real 48-rule engine; fix 2 matching/data-gap bugs the matrix caught |
+| `06d5940` | Step 12: fix rule evaluation to use TrueView-specific SDF columns and the media brief's header metadata (rules 1, 14, 19, 22, 23, 25, 27, 38, 43) — real fails cut from 7 to 1 |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
