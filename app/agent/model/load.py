@@ -25,3 +25,21 @@ def load_explain_model() -> BedrockModel:
         max_tokens=MAX_TOKENS,
         boto_client_config=_BOTO_RETRY_CONFIG,
     )
+
+
+# Short max_tokens + a tight boto read timeout + no SDK-level retries — the
+# caller (grounded_chat.summarize_for_manager) wraps this in its own 20s
+# wall-clock timeout, so a slow/throttled Bedrock call can never make
+# "Summarise today for my manager" look like it hung.
+_SUMMARY_POLISH_CONFIG = Config(retries={"max_attempts": 1}, read_timeout=15, connect_timeout=5)
+
+
+def load_summary_polish_model() -> BedrockModel:
+    """Fast, cheap model used only to rephrase an already-computed
+    deterministic summary into manager-friendly prose — never to compute any
+    number itself."""
+    return BedrockModel(
+        model_id="global.anthropic.claude-haiku-4-5-20251001-v1:0",
+        max_tokens=400,
+        boto_client_config=_SUMMARY_POLISH_CONFIG,
+    )

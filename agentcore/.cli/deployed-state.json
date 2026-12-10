@@ -1,0 +1,16 @@
+{
+  "targets": {
+    "default": {
+      "resources": {
+        "memories": {
+          "agentMemory": {
+            "memoryId": "CampaignQACopilot_default_agentMemory-MujU4X6u4O",
+            "memoryArn": "arn:aws:bedrock-agentcore:us-west-2:959454147637:memory/CampaignQACopilot_default_agentMemory-MujU4X6u4O"
+          }
+        },
+        "stackName": "AgentCore-CampaignQACopilot-default",
+        "deployHash": "ff12f4478a101a34"
+      }
+    }
+  }
+}

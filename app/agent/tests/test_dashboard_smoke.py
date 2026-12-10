@@ -161,3 +161,182 @@ def test_home_cards_guided_demo_queue_and_copilot_quick_prompts(patched_file_upl
     quick_prompt_buttons[0].click()
     at.run(timeout=60)
     assert not at.exception, f"After clicking a Copilot quick prompt: {[e.value for e in at.exception]}"
+
+
+class _EchoingAgent:
+    """Overrides the suite's default canned-response fake Agent (see
+    conftest.py's autouse _no_real_bedrock_calls) so a test can see exactly
+    what prompt/context reached the model — proving the dashboard-built,
+    id-citing context actually made it into the call, not just that
+    *some* response came back."""
+
+    def __init__(self, *a, **k):
+        pass
+
+    def __call__(self, prompt, *a, **k):
+        return f"ECHO: {prompt}"
+
+
+QUICK_PROMPTS = [
+    "What failed in pre-launch QA?",
+    "Which campaigns are overpacing?",
+    "Any tracking issues?",
+    "What needs my approval?",
+    "Summarise today for my manager",
+]
+
+
+def _load_demo_data(at):
+    at.toggle(key="guided_demo_toggle").set_value(True)
+    at.run(timeout=60)
+    assert not at.exception, f"After enabling guided demo: {[e.value for e in at.exception]}"
+    _find_button(at, "Load demo data").click()
+    at.run(timeout=60)
+    assert not at.exception, f"After Load demo data: {[e.value for e in at.exception]}"
+
+
+def _last_assistant_message(at):
+    assistant_messages = [m for m in at.chat_message if m.name == "assistant"]
+    assert assistant_messages, "Expected at least one assistant chat message"
+    return assistant_messages[-1]
+
+
+def _last_assistant_message_text(at) -> str:
+    msg = _last_assistant_message(at)
+    return "\n".join(m.value for m in msg.markdown)
+
+
+def _last_assistant_message_path_caption(at) -> str:
+    msg = _last_assistant_message(at)
+    captions = list(msg.caption)
+    assert captions, "Expected a 'via ...' path caption on the assistant message"
+    return captions[0].value
+
+
+def test_all_five_quick_prompts_return_grounded_answers_via_local_fallback(
+    patched_file_uploader, monkeypatch
+):
+    """With no deployed AgentCore runtime reachable in this sandboxed test
+    env (no .bedrock_agentcore.yaml / ARN), every quick prompt must fall
+    back to the local grounded_reasoning/grounded_lookup call, carrying the
+    SAME dashboard-built context an AgentCore call would have gotten — and
+    the response actually has to reflect that context (an id), not just
+    not-crash."""
+    import agentcore_client
+    import strands
+
+    monkeypatch.setattr(strands, "Agent", _EchoingAgent)
+    # Force the AgentCore leg to fail regardless of whether a real deployed
+    # runtime ARN happens to be configured in this environment — this test
+    # is specifically about the local-fallback wiring, not a live network call.
+    monkeypatch.setattr(
+        agentcore_client, "invoke_agentcore",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("simulated: no deployed runtime")),
+    )
+
+    at = AppTest.from_file(APP_PATH)
+    at.run(timeout=60)
+    assert not at.exception
+
+    _load_demo_data(at)
+
+    for quick_prompt in QUICK_PROMPTS:
+        buttons = [b for b in at.button if b.label == quick_prompt]
+        assert buttons, f"Expected a quick-prompt chip labeled {quick_prompt!r}"
+        buttons[0].click()
+        at.run(timeout=60)
+        assert not at.exception, f"After {quick_prompt!r}: {[e.value for e in at.exception]}"
+
+        path_caption = _last_assistant_message_path_caption(at)
+        reply = _last_assistant_message_text(at)
+        assert "via local fallback" in path_caption or "via deterministic summary" in path_caption, (
+            f"Expected a local-fallback/deterministic-summary path caption for {quick_prompt!r}, got: {path_caption!r}"
+        )
+        if quick_prompt != "Summarise today for my manager":
+            # The echoing fake Agent returns "ECHO: <prompt we sent>" — so
+            # finding an id marker in the reply proves the grounded,
+            # id-bearing context (not just the bare question) reached the model.
+            assert "::" in reply, (
+                f"Expected an id citation (contains '::') to reach the model for {quick_prompt!r}, got: {reply!r}"
+            )
+        else:
+            # Deterministic-first: never routed through a model/AgentCore at
+            # all, so it can never say it "couldn't produce a summary".
+            assert "couldn't produce a summary" not in reply.lower()
+            assert "could not" not in reply.lower()
+
+
+def test_summarise_quick_prompt_never_times_out_and_never_says_it_failed(
+    patched_file_uploader, monkeypatch
+):
+    """Regression for the "Summarise today for my manager" timeout bug:
+    even if the Haiku polish step is slow, the deterministic summary must
+    still render promptly and never read as a failure."""
+    import time
+
+    import strands
+
+    class _SlowAgent:
+        def __init__(self, *a, **k):
+            pass
+
+        def __call__(self, *a, **k):
+            time.sleep(2)
+            return "too slow to matter"
+
+    monkeypatch.setattr(strands, "Agent", _SlowAgent)
+
+    at = AppTest.from_file(APP_PATH)
+    at.run(timeout=60)
+    assert not at.exception
+
+    _load_demo_data(at)
+
+    buttons = [b for b in at.button if b.label == "Summarise today for my manager"]
+    assert buttons, "Expected the 'Summarise today for my manager' quick-prompt chip"
+    buttons[0].click()
+    at.run(timeout=60)
+    assert not at.exception
+
+    reply = _last_assistant_message_text(at)
+    assert "could not" not in reply.lower()
+    assert "couldn't" not in reply.lower()
+
+
+def test_quick_prompt_answers_via_a_simulated_successful_agentcore_call(
+    patched_file_uploader, monkeypatch
+):
+    """Simulates a successful deployed AgentCore runtime (no real ARN/
+    credentials exist in this sandboxed test environment) by monkeypatching
+    agentcore_client.invoke_agentcore directly, proving the dashboard's
+    AgentCore-path wiring (payload shape, context forwarded, response
+    threaded back into the chat) works end to end when the remote call
+    succeeds, not just when it falls back."""
+    import agentcore_client
+
+    captured = {}
+
+    def _fake_invoke_agentcore(prompt, session_id=None, context=None, mode=None):
+        captured.update(prompt=prompt, session_id=session_id, context=context, mode=mode)
+        return f"AGENTCORE ECHO: {context}"
+
+    monkeypatch.setattr(agentcore_client, "invoke_agentcore", _fake_invoke_agentcore)
+
+    at = AppTest.from_file(APP_PATH)
+    at.run(timeout=60)
+    assert not at.exception
+
+    _load_demo_data(at)
+
+    buttons = [b for b in at.button if b.label == "What needs my approval?"]
+    assert buttons, "Expected the 'What needs my approval?' quick-prompt chip"
+    buttons[0].click()
+    at.run(timeout=60)
+    assert not at.exception
+
+    path_caption = _last_assistant_message_path_caption(at)
+    reply = _last_assistant_message_text(at)
+    assert "via AgentCore runtime" in path_caption
+    assert "AGENTCORE ECHO:" in reply
+    assert captured.get("context"), "Expected a non-empty grounded context to be forwarded to AgentCore"
+    assert "::" in captured["context"], "Expected the forwarded context to contain id-bearing lines"

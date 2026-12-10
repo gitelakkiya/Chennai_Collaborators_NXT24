@@ -25,7 +25,9 @@ GROUNDING_SYSTEM_RULES = (
     "If the CONTEXT does not contain enough information to answer the "
     "question, reply with exactly: 'Not enough evidence in the loaded "
     "findings/queue/audit log to answer that.' Do not speculate beyond the "
-    "CONTEXT to fill a gap."
+    "CONTEXT to fill a gap. Never mention internal tool, function, or "
+    "endpoint names (e.g. run_full_review, qa_check, generate_sample_campaign) "
+    "to the user — describe what to do in plain language instead."
 )
 
 
@@ -146,38 +148,275 @@ _UNAVAILABLE_MESSAGE = (
 )
 
 
-def grounded_lookup(question: str) -> str:
+def grounded_lookup(question: str, context: str | None = None) -> str:
     """Simple, direct lookup against QA findings / monitoring findings /
     approval queue / audit log — e.g. 'what's the status of queue item X',
     'what did rule 27 fail on'. Uses Haiku since this is retrieval, not
     reasoning. Retries on throttle/timeout, then falls back to a plain
-    unavailable message — never a raw exception/stack trace."""
+    unavailable message — never a raw exception/stack trace.
+
+    context, when given, is used verbatim instead of rebuilding it from this
+    process's own DB — the caller (the dashboard, or main.py's entrypoint
+    acting on a payload the dashboard sent) may be a different process than
+    the one that actually has the loaded data (e.g. the AgentCore runtime
+    has its own, separate DuckDB from the local dashboard's)."""
     from strands import Agent
 
     from specialists.llm_resilience import call_with_retry
 
     agent = Agent(model=load_explain_model(), system_prompt=GROUNDING_SYSTEM_RULES)
-    prompt = f"CONTEXT:\n{build_grounding_context()}\n\nQUESTION: {question}"
+    prompt = f"CONTEXT:\n{context if context is not None else build_grounding_context()}\n\nQUESTION: {question}"
     try:
         return str(call_with_retry(agent, prompt))
     except Exception:
         return _UNAVAILABLE_MESSAGE
 
 
-def grounded_reasoning(question: str) -> str:
+def grounded_reasoning(question: str, context: str | None = None) -> str:
     """Comparative or explanatory questions that require reasoning across
     multiple findings/queue items/audit entries — e.g. 'why is this line
     flagged senior approval', 'summarize all underdelivering lines'. Uses
     Sonnet since this is reasoning, not plain retrieval. Retries on
     throttle/timeout, then falls back to a plain unavailable message —
-    never a raw exception/stack trace."""
+    never a raw exception/stack trace.
+
+    context, when given, is used verbatim instead of rebuilding it from this
+    process's own DB — see grounded_lookup's docstring."""
     from strands import Agent
 
     from specialists.llm_resilience import call_with_retry
 
     agent = Agent(model=load_model(), system_prompt=GROUNDING_SYSTEM_RULES)
-    prompt = f"CONTEXT:\n{build_grounding_context()}\n\nQUESTION: {question}"
+    prompt = f"CONTEXT:\n{context if context is not None else build_grounding_context()}\n\nQUESTION: {question}"
     try:
         return str(call_with_retry(agent, prompt))
     except Exception:
         return _UNAVAILABLE_MESSAGE
+
+
+# ---- Compact, run-scoped context for Copilot requests (dashboard-built) ---
+# The dashboard builds this itself and sends it with every Copilot request —
+# to AgentCore AND to the local fallback — because the deployed AgentCore
+# runtime has its own, separate DuckDB (resets on cold start) and otherwise
+# has no way to see what's actually loaded in the dashboard right now.
+
+MAX_CONTEXT_CHARS = 12000
+NO_DATA_MESSAGE = (
+    "No data loaded yet — upload files in Upload & Mapping / Pacing & "
+    "Monitoring, or turn on Guided demo → Load demo data."
+)
+
+
+def _qa_fails_and_gaps(run_id: str) -> tuple[list[dict], list[dict]]:
+    from db import get_conn
+
+    conn = get_conn()
+    findings = conn.execute(
+        "SELECT * FROM provided_qa_findings WHERE run_id = ?", [run_id]
+    ).fetchdf()
+    conn.close()
+    fails = findings[findings["status"] == "fail"] if not findings.empty else findings
+    gaps = findings[findings["status"] == "cant_check"] if not findings.empty else findings
+    gap_summary = (
+        gaps.groupby(["rule_id", "description"])["mp_row_id"].nunique()
+        .reset_index(name="lines_affected").to_dict("records")
+    ) if not gaps.empty else []
+    return fails.to_dict("records"), gap_summary
+
+
+def _pacing_rows_and_incidents() -> tuple[list[dict], list[dict]]:
+    from specialists import pacing_monitoring_store
+
+    run_id = "pacing-agent"
+    pacing = pacing_monitoring_store.load_output(run_id, "pacing")
+    incidents = pacing_monitoring_store.load_output(run_id, "incidents")
+    rows = pacing.get("rows", []) if isinstance(pacing, dict) else []
+    return rows, incidents or []
+
+
+def _queue_items() -> list[dict]:
+    from specialists import real_governance
+
+    try:
+        return real_governance.list_queue()
+    except Exception:
+        return []
+
+
+def _audit_entries(limit: int = 20) -> list[dict]:
+    from specialists import real_governance
+
+    try:
+        items = real_governance.list_audit_log()
+    except Exception:
+        return []
+    return items[-limit:]
+
+
+def has_any_loaded_data(qa_run_id: str) -> bool:
+    """True if there's anything at all to ground a Copilot answer in — QA
+    fails/gaps, pacing rows, monitoring incidents, or a non-empty approval
+    queue. Used to short-circuit straight to NO_DATA_MESSAGE without ever
+    calling a model (faster, cheaper, and avoids any risk of the model
+    inventing an answer when there's nothing loaded)."""
+    fails, gaps = _qa_fails_and_gaps(qa_run_id)
+    rows, incidents = _pacing_rows_and_incidents()
+    return bool(fails or gaps or rows or incidents or _queue_items())
+
+
+def build_active_context(qa_run_id: str) -> str:
+    """A compact, run-scoped grounding context for the ACTIVE QA run and the
+    pacing agent's most recent run: QA fails with ids + a data-gaps summary
+    (not the full pass list), pacing rows with status, monitoring incidents
+    with ids, approval-queue items with status, and the last 20 audit
+    entries — capped at MAX_CONTEXT_CHARS so a Copilot request never ships
+    an unbounded payload."""
+    fails, gap_summary = _qa_fails_and_gaps(qa_run_id)
+    pacing_rows, incidents = _pacing_rows_and_incidents()
+    queue = _queue_items()
+    audit = _audit_entries()
+
+    sections = []
+
+    if not fails and not gap_summary:
+        sections.append(f"QA ({qa_run_id}): no fails or data gaps loaded.")
+    else:
+        lines = [f"QA FAILS ({qa_run_id}, id = qa::<rule_id>::<mp_row_id>):"]
+        for r in fails:
+            fid = f"qa::{r['rule_id']}::{r['mp_row_id']}"
+            lines.append(f"- ({fid}) rule={r['description']!r} evidence={r['evidence']!r} fix={r['fix']!r}")
+        if gap_summary:
+            lines.append("QA DATA GAPS (summary, not a full list):")
+            for g in gap_summary:
+                lines.append(f"- rule {g['rule_id']} ({g['description']!r}): "
+                              f"{g['lines_affected']} line(s) can't be checked")
+        sections.append("\n".join(lines))
+
+    if not pacing_rows and not incidents:
+        sections.append("PACING & MONITORING: none loaded.")
+    else:
+        lines = []
+        if pacing_rows:
+            lines.append("PACING ROWS (id = pacing::<account>::<platform>):")
+            for r in pacing_rows:
+                fid = f"pacing::{r['account']}::{r.get('platform')}"
+                lines.append(f"- ({fid}) status={r['status']} pacing={r.get('pacing')} "
+                              f"spend_till_date={r.get('spend_till_date')} "
+                              f"forecasted_spend={r.get('forecasted_spend')}")
+        if incidents:
+            lines.append("MONITORING INCIDENTS (id = monagent::<type>::<account>::<platform>::<first_date>):")
+            for i in incidents:
+                fid = f"monagent::{i['anomaly_type']}::{i['account']}::{i.get('platform')}::{i['first_date']}"
+                lines.append(f"- ({fid}) severity={i['severity']} dates={i['first_date']}..{i['last_date']} "
+                              f"money_at_risk={i.get('money_at_risk')}")
+        sections.append("\n".join(lines))
+
+    if not queue:
+        sections.append("APPROVAL QUEUE: empty.")
+    else:
+        lines = ["APPROVAL QUEUE (id = queue_id):"]
+        for q in queue:
+            lines.append(f"- (queue_id: {q['queue_id']}) status={q['status']} source={q['source']} "
+                          f"line_item={q['line_item']} risk_tier={q['risk_tier']}")
+        sections.append("\n".join(lines))
+
+    if not audit:
+        sections.append("AUDIT LOG: empty.")
+    else:
+        lines = ["AUDIT LOG (last 20, id = audit_id):"]
+        for a in audit:
+            lines.append(f"- (audit_id: {a['audit_id']}) {a['timestamp']} "
+                          f"decision={a['decision']!r} reason={a.get('reason', '')!r}")
+        sections.append("\n".join(lines))
+
+    context = "\n\n".join(sections)
+    if len(context) > MAX_CONTEXT_CHARS:
+        context = context[:MAX_CONTEXT_CHARS] + "\n...(truncated)"
+    return context
+
+
+# ---- Deterministic "summarise today" + a best-effort Haiku polish --------
+
+def _money_at_risk(item: dict) -> float:
+    import re
+
+    m = re.search(r"[\d,]+\.?\d*", str(item.get("expected_impact", "")))
+    return float(m.group().replace(",", "")) if m else 0.0
+
+
+def build_deterministic_summary(qa_run_id: str) -> str:
+    """Counts, the top 3 issues by money at risk, and approval counts —
+    computed directly from the loaded data, no LLM involved. This is always
+    shown verbatim if the Haiku polish step below fails or times out, so
+    "Summarise today for my manager" can never come back empty."""
+    from specialists import real_governance
+
+    fails, gap_summary = _qa_fails_and_gaps(qa_run_id)
+    pacing_rows, incidents = _pacing_rows_and_incidents()
+    queue = _queue_items()
+
+    high = sum(1 for i in incidents if i.get("severity") == "High")
+    medium = sum(1 for i in incidents if i.get("severity") == "Medium")
+    low = sum(1 for i in incidents if i.get("severity") == "Low")
+    pending = sum(1 for q in queue if q["status"] == real_governance.STATUS_PENDING)
+    approved = sum(1 for q in queue if q["status"] == real_governance.STATUS_APPROVED)
+    rejected = sum(1 for q in queue if q["status"] == real_governance.STATUS_REJECTED)
+
+    top_issues = sorted(incidents, key=lambda i: -(i.get("money_at_risk") or 0))[:3]
+
+    lines = [
+        f"QA: {len(fails)} fail(s), {len(gap_summary)} rule(s) with data gaps.",
+        f"Pacing & Monitoring: {len(pacing_rows)} campaign(s) tracked, "
+        f"{len(incidents)} incident(s) (High {high} / Medium {medium} / Low {low}).",
+        f"Approvals: {pending} pending, {approved} approved, {rejected} rejected.",
+    ]
+    if top_issues:
+        lines.append("Top issues by money at risk:")
+        for i in top_issues:
+            lines.append(f"- {i['account']} / {i.get('platform') or '-'}: {i['anomaly_type'].replace('_', ' ')}, "
+                         f"money at risk {i.get('money_at_risk')} "
+                         f"(monagent::{i['anomaly_type']}::{i['account']}::{i.get('platform')}::{i['first_date']})")
+    else:
+        lines.append("No monitoring incidents with money at risk right now.")
+    return "\n".join(lines)
+
+
+def summarize_for_manager(qa_run_id: str, timeout_s: float = 20.0) -> tuple[str, str]:
+    """"Summarise today for my manager": build the deterministic summary
+    first, then give Haiku up to timeout_s to polish the wording (max 400
+    tokens) into manager-friendly prose. On any failure or timeout, the
+    deterministic summary itself is returned — never a "couldn't produce a
+    summary" message. Returns (text, path_used)."""
+    import concurrent.futures
+
+    deterministic = build_deterministic_summary(qa_run_id)
+
+    def _polish():
+        from strands import Agent
+
+        from model.load import load_summary_polish_model
+
+        agent = Agent(
+            model=load_summary_polish_model(),
+            system_prompt=(
+                "Rewrite the following campaign status summary as 3-5 short, "
+                "clear sentences for a manager update. Do not invent, add, or "
+                "drop any number, id, or fact — only rephrase what's given. "
+                "Never mention internal tool or function names."
+            ),
+        )
+        return str(agent(deterministic))
+
+    # Not a `with` block: ThreadPoolExecutor.__exit__ calls shutdown(wait=True),
+    # which would block until the polish call finishes anyway — defeating the
+    # timeout below if Bedrock is slow/hung. shutdown(wait=False) lets this
+    # function return on time regardless of how long the background call takes.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_polish)
+    try:
+        result = future.result(timeout=timeout_s)
+        executor.shutdown(wait=False)
+        return result, "deterministic summary, Haiku-polished"
+    except Exception:
+        executor.shutdown(wait=False)
+        return deterministic, "deterministic summary (polish unavailable)"

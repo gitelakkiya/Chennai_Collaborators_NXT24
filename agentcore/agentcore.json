@@ -9,8 +9,11 @@
       "modelProvider": "Bedrock",
       "entrypoint": "main.py",
       "codeLocation": "app/agent",
-      "runtimeVersion": "PYTHON_3_14",
-      "protocol": "HTTP"
+      "runtimeVersion": "PYTHON_3_12",
+      "protocol": "HTTP",
+      "envVars": [
+        { "name": "CAMPAIGN_DB_PATH", "value": "/tmp/campaign.duckdb" }
+      ]
     }
   ],
   "memories": [

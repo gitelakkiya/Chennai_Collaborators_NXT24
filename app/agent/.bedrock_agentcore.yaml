@@ -30,8 +30,8 @@ agents:
         idle_runtime_session_timeout: null
         max_lifetime: null
     bedrock_agentcore:
-      agent_id: campaignqa_orchestrator-qjCqFeFMAJ
-      agent_arn: arn:aws:bedrock-agentcore:us-west-2:959454147637:runtime/campaignqa_orchestrator-qjCqFeFMAJ
+      agent_id: CampaignQACopilot_default_agent-eVl8J6Hk3y
+      agent_arn: arn:aws:bedrock-agentcore:us-west-2:959454147637:runtime/CampaignQACopilot_default_agent-eVl8J6Hk3y
       agent_session_id: null
     codebuild:
       project_name: null

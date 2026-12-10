@@ -1812,25 +1812,7 @@ with _tab_map[TAB_CHAT]:
             st.session_state["queued_prompt"] = _qp_text
             st.rerun()
 
-    def _local_orchestrator():
-        from model.load import load_model
-        from agents import SPECIALIST_TOOLS
-        from strands import Agent
-        return Agent(
-            model=load_model(),
-            system_prompt=(
-                "You are the Campaign QA and Monitoring Copilot. ANY chat message, "
-                "including ones that look unrelated to campaigns (general knowledge, "
-                "off-topic small talk), MUST be answered by delegating to chat_lookup "
-                "(simple direct lookups) or chat_reasoning (anything needing "
-                "comparison/summary/explanation across multiple items) — never answer "
-                "yourself or from your own knowledge. Both are grounded strictly in "
-                "the currently loaded QA findings, monitoring findings, approval "
-                "queue, and audit log, cite the finding/queue/audit id behind every "
-                "claim, and say there's not enough evidence rather than guessing."
-            ),
-            tools=SPECIALIST_TOOLS,
-        )
+    _SUMMARY_PROMPT = "Summarise today for my manager"
 
     if "chat_history" not in st.session_state:
         st.session_state["chat_history"] = []
@@ -1850,13 +1832,29 @@ with _tab_map[TAB_CHAT]:
         with st.chat_message("user"):
             st.write(prompt)
         with st.chat_message("assistant"):
+            from specialists import grounded_chat
+
+            _qa_run_id = st.session_state.get("active_run_id", "provided-files")
             with st.spinner("Thinking..."):
-                from agentcore_client import invoke_orchestrator
-                outcome = _run_safely(
-                    invoke_orchestrator, prompt, _local_orchestrator,
-                    session_id=st.session_state["chat_session_id"],
-                    friendly="Could not get a response (AgentCore and the local fallback both failed).",
-                )
+                if not grounded_chat.has_any_loaded_data(_qa_run_id):
+                    outcome = (grounded_chat.NO_DATA_MESSAGE, "no data loaded")
+                elif prompt.strip().lower() == _SUMMARY_PROMPT.lower():
+                    # Deterministic first, Haiku polish second (20s cap) — never
+                    # routed through AgentCore, so a slow network can't make
+                    # this specific prompt hang the way it used to.
+                    outcome = _run_safely(
+                        grounded_chat.summarize_for_manager, _qa_run_id,
+                        friendly="Could not build today's summary.",
+                    )
+                else:
+                    _context = grounded_chat.build_active_context(_qa_run_id)
+                    from agentcore_client import invoke_orchestrator
+                    outcome = _run_safely(
+                        invoke_orchestrator, prompt,
+                        lambda: grounded_chat.grounded_reasoning(prompt, _context),
+                        session_id=st.session_state["chat_session_id"], context=_context,
+                        friendly="Could not get a response (AgentCore and the local fallback both failed).",
+                    )
             if outcome is not None:
                 response, path_used = outcome
                 st.session_state["last_execution_path"] = path_used

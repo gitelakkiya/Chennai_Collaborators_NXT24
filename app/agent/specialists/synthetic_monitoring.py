@@ -1,7 +1,8 @@
 """Phase 2 (anomaly half): SYNTHETIC daily delivery history for every Phase-1
 matched line item, with labeled anomalies planted on purpose, plus detection
-via rolling-baseline z-score + Isolation Forest (the ML component the brief
-asks for). Nothing here is real — no provided file has day-by-day history,
+via rolling-baseline z-score + a Mahalanobis-distance multivariate check (the
+ML component the brief asks for). Nothing here is real — no provided file
+has day-by-day history,
 only point-in-time snapshots — so this is clearly labeled SYNTHETIC
 everywhere it surfaces, per PROJECT_BRIEF.md's "label observed vs projected"
 governance rule.
@@ -15,6 +16,7 @@ import pandas as pd
 N_DAYS = 30
 ROLLING_WINDOW = 7
 Z_THRESHOLD = 2.5
+MULTIVARIATE_CONTAMINATION = 0.15  # matches the IsolationForest default this replaced
 ANOMALY_TYPES = ["spend_spike", "underdelivery", "tracking_failure", "unusual_cpa", "unusual_ctr"]
 
 ANOMALY_DESCRIPTIONS = {
@@ -139,15 +141,23 @@ def _zscore_flags(series: pd.Series) -> pd.Series:
 
 
 def _isolation_forest_flags(df: pd.DataFrame) -> pd.Series:
-    from sklearn.ensemble import IsolationForest
-
+    """Flags the most multivariate-outlying days across spend/ctr/clicks/cpa
+    jointly, by Mahalanobis distance from the group's mean — a dependency-
+    free stand-in for the IsolationForest-based score this replaced (same
+    ~MULTIVARIATE_CONTAMINATION fraction flagged), dropping the scipy/
+    scikit-learn dependency (~160MB) that pushed the AgentCore deploy
+    artifact over its 250MB size limit."""
     features = df[["spend", "ctr", "clicks"]].copy()
     features["cpa_filled"] = df["cpa"].fillna(features["spend"].max() * 2)  # tracking failures -> sentinel-high CPA
     if len(features) < 8:
         return pd.Series(False, index=df.index)
-    model = IsolationForest(contamination=0.15, random_state=0)
-    preds = model.fit_predict(features)
-    return pd.Series(preds == -1, index=df.index)
+    values = features.to_numpy(dtype=float)
+    centered = values - values.mean(axis=0)
+    cov = np.cov(values, rowvar=False)
+    inv_cov = np.linalg.pinv(cov)
+    distances = np.sqrt(np.einsum("ij,jk,ik->i", centered, inv_cov, centered))
+    threshold = np.quantile(distances, 1 - MULTIVARIATE_CONTAMINATION)
+    return pd.Series(distances >= threshold, index=df.index)
 
 
 def detect_anomalies(daily_df: pd.DataFrame) -> list[dict]:

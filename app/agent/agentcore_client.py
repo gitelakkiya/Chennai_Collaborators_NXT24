@@ -36,9 +36,17 @@ def get_agent_runtime_arn() -> str | None:
         return None
 
 
-def invoke_agentcore(prompt: str, session_id: str | None = None) -> str:
+def invoke_agentcore(prompt: str, session_id: str | None = None, context: str | None = None,
+                      mode: str | None = None) -> str:
     """Invoke the deployed orchestrator. Raises on any failure — callers
-    should catch and fall back to the local agent."""
+    should catch and fall back to the local agent.
+
+    context, when given, is sent alongside the prompt so the remote
+    orchestrator — which has its own, separate DuckDB, reset on cold start —
+    answers from the SAME grounded data the caller already has locally,
+    instead of (often empty) data in its own DB. mode is "lookup" or
+    "reasoning", picking which grounded model main.py uses for a
+    context-carrying request; ignored otherwise."""
     arn = get_agent_runtime_arn()
     if not arn:
         raise RuntimeError("No deployed AgentCore runtime ARN found in .bedrock_agentcore.yaml")
@@ -47,13 +55,19 @@ def invoke_agentcore(prompt: str, session_id: str | None = None) -> str:
     if len(session_id) < _MIN_SESSION_ID_LEN:
         session_id = (session_id + "-" + str(uuid.uuid4()))[:64]
 
+    payload = {"prompt": prompt}
+    if context is not None:
+        payload["context"] = context
+    if mode is not None:
+        payload["mode"] = mode
+
     client = boto3.client("bedrock-agentcore", region_name=AGENTCORE_REGION, config=_CLIENT_CONFIG)
     response = client.invoke_agent_runtime(
         agentRuntimeArn=arn,
         runtimeSessionId=session_id,
         contentType="application/json",
         accept="application/json",
-        payload=json.dumps({"prompt": prompt}).encode("utf-8"),
+        payload=json.dumps(payload).encode("utf-8"),
     )
     body = response["response"].read()
     return _extract_text(body)
@@ -105,13 +119,17 @@ def _extract_text(body: bytes) -> str:
     return text_as_str
 
 
-def invoke_orchestrator(prompt: str, local_agent_factory, session_id: str | None = None) -> tuple[str, str]:
-    """Try AgentCore first, fall back to a locally-constructed agent on any
-    failure. local_agent_factory is a zero-arg callable returning a Strands
-    Agent (called lazily, only if the remote call fails). Returns
+def invoke_orchestrator(prompt: str, local_fallback_fn, session_id: str | None = None,
+                         context: str | None = None, mode: str | None = None) -> tuple[str, str]:
+    """Try AgentCore first, fall back to a local callable on any failure.
+    local_fallback_fn is a zero-arg callable returning the answer string
+    directly (called lazily, only if the remote call fails) — not a Strands
+    Agent factory, so the local fallback can use exactly the same grounded-
+    context call the caller already built, rather than a separate
+    tool-calling agent that might answer differently. context/mode are
+    forwarded to AgentCore — see invoke_agentcore's docstring. Returns
     (response_text, path_used) so the UI can show which one actually ran."""
     try:
-        return invoke_agentcore(prompt, session_id), PATH_AGENTCORE
+        return invoke_agentcore(prompt, session_id, context=context, mode=mode), PATH_AGENTCORE
     except Exception:
-        agent = local_agent_factory()
-        return str(agent(prompt)), PATH_LOCAL
+        return str(local_fallback_fn()), PATH_LOCAL
