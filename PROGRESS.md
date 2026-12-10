@@ -60,6 +60,7 @@ Status as of Step 7 (generic ingestion for ANY media plan/DSP export — latest 
 | `8c29cee` | Phase 3: unified approval queue, DynamoDB audit log, governance tools |
 | `178ccd0` | Deploy orchestrator to Bedrock AgentCore, local-agent fallback in the UI |
 | `a667c51` | Step 6: grounded Copilot Chat, real-data evaluation tab, messy-input hardening |
+| `fb74059` | Step 7: generic ingestion pipeline for any media plan / DSP export |
 
 The 4 real provided files are committed under `agentcore/data/provided/` (local dev) and duplicated under `app/agent/data/provided/` (bundled for AgentCore deployment, since only `app/agent` gets packaged) — per the brief, this repo is the only backup once the AWS account is deleted.
 
