@@ -486,40 +486,72 @@ def list_audit_log(run_id: str | None = None) -> list[dict]:
     return sorted(items, key=lambda i: i["timestamp"], reverse=True)
 
 
-def reset_demo(actor: str = "demo reset") -> dict:
-    """Clear the approval queue and audit log for a clean live demo, and
-    record the reset itself as the one new audit entry — a reset is a
-    governance event too, never a silent wipe."""
-    approval_table = _approval_table()
-    audit_table = _audit_table()
+_RUN_SCOPED_TABLES = [
+    "provided_mp_dsp_match", "provided_qa_findings", "pacing_results",
+    "synthetic_daily_history", "synthetic_answer_key", "monitoring_findings",
+]
 
+
+def delete_run(run_id: str, actor: str = "human reviewer") -> dict:
+    """Delete one run's results (DuckDB QA/pacing/monitoring rows + the runs
+    table entry) and its PENDING approval-queue items, and record the
+    deletion as one new audit entry. Already-decided (approved/rejected)
+    queue items and the audit log itself are never touched — that history
+    stays exactly as it is."""
+    from db import get_conn
+
+    approval_table = _approval_table()
+    pending = [i for i in approval_table.scan().get("Items", [])
+               if i.get("run_id", "provided-files") == run_id and i["status"] == STATUS_PENDING]
+    for item in pending:
+        approval_table.delete_item(Key={"queue_id": item["queue_id"]})
+
+    conn = get_conn()
+    for table in _RUN_SCOPED_TABLES:
+        conn.execute(f"DELETE FROM {table} WHERE run_id = ?", [run_id])
+    conn.execute("DELETE FROM pacing_monitoring_input WHERE run_id = ?", [run_id])
+    conn.execute("DELETE FROM pacing_monitoring_output WHERE run_id = ?", [run_id])
+    conn.execute("DELETE FROM runs WHERE run_id = ?", [run_id])
+    conn.close()
+
+    _log_audit(actor, "n/a", f"run:{run_id}", f"Deleted run {run_id!r}: "
+               f"{len(pending)} pending queue item(s) removed.", "delete run", "delete_run",
+               reason=f"Run {run_id!r} deleted.", run_id=run_id)
+    return {"status": "ok", "run_id": run_id, "cleared_pending_queue_items": len(pending)}
+
+
+def reset_workspace(actor: str = "workspace reset") -> dict:
+    """Clear every run (DuckDB) and the entire approval queue for a clean
+    workspace, but never the audit log — a reset is a governance event
+    too, recorded as the one new audit entry, never a silent wipe."""
+    from db import get_conn
+
+    approval_table = _approval_table()
     queue_items = approval_table.scan().get("Items", [])
     for item in queue_items:
         approval_table.delete_item(Key={"queue_id": item["queue_id"]})
 
-    audit_items = audit_table.scan().get("Items", [])
-    for item in audit_items:
-        audit_table.delete_item(Key={"audit_id": item["audit_id"]})
+    conn = get_conn()
+    for table in _RUN_SCOPED_TABLES + ["pacing_monitoring_input", "pacing_monitoring_output", "runs"]:
+        conn.execute(f"DELETE FROM {table}")
+    conn.close()
 
-    _log_audit(actor, "n/a", "demo-reset", f"Cleared {len(queue_items)} queue item(s) and "
-               f"{len(audit_items)} prior audit entr(y/ies).", "reset demo state", "reset_demo",
-               reason="Demo reset requested.")
-    return {"status": "ok", "cleared_queue_items": len(queue_items), "cleared_audit_entries": len(audit_items)}
+    _log_audit(actor, "n/a", "workspace-reset", f"Cleared {len(queue_items)} queue item(s) and "
+               "every run — the audit log itself was kept.", "reset workspace", "reset_workspace",
+               reason="Workspace reset requested.")
+    return {"status": "ok", "cleared_queue_items": len(queue_items)}
 
 
 def list_runs() -> list[dict]:
-    """All runs recorded in DuckDB's runs table (both the original real-files
-    ingestion and every generic-pipeline run), newest first."""
+    """Every run actually recorded in DuckDB's runs table, newest first —
+    never a synthesized placeholder row for a run that was never created
+    this session (a fresh/reset workspace returns an empty list)."""
     from db import get_conn, init_schema
 
     init_schema()
     conn = get_conn()
     rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchdf().to_dict("records")
     conn.close()
-    if not any(r["run_id"] == "provided-files" for r in rows):
-        rows.insert(0, {"run_id": "provided-files", "created_at": None, "file_type": "real client files",
-                         "mp_filename": "agentcore/data/provided/*", "dsp_filename": "agentcore/data/provided/*",
-                         "status": "legacy"})
     return rows
 
 

@@ -14,7 +14,10 @@ import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from specialists import provided_data
+
 APP_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "..", "dashboard", "app.py")
+PROVIDED_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "provided")
 
 
 class _FakeUploadedFile:
@@ -24,6 +27,11 @@ class _FakeUploadedFile:
 
     def getvalue(self) -> bytes:
         return self._data
+
+
+def _provided_file_bytes(filename: str) -> bytes:
+    with open(os.path.join(PROVIDED_DIR, filename), "rb") as f:
+        return f.read()
 
 
 def _sample_pacing_workbook_bytes() -> bytes:
@@ -59,8 +67,13 @@ def _sample_pacing_workbook_bytes() -> bytes:
 
 
 def _fake_file_uploader(label, *args, **kwargs):
-    if kwargs.get("key") == "pacing_primary_upload":
+    key = kwargs.get("key")
+    if key == "pacing_primary_upload":
         return _FakeUploadedFile("sample_pacing_workbook.xlsx", _sample_pacing_workbook_bytes())
+    if key == "generic_mp_upload":
+        return _FakeUploadedFile(provided_data.MEDIA_PLAN_FILE, _provided_file_bytes(provided_data.MEDIA_PLAN_FILE))
+    if key == "generic_dsp_upload":
+        return _FakeUploadedFile(provided_data.SDF_EXPORT_FILE, _provided_file_bytes(provided_data.SDF_EXPORT_FILE))
     return None
 
 
@@ -94,19 +107,20 @@ def test_every_tab_renders_with_sample_data_no_exception(patched_file_uploader):
     at.run(timeout=60)
     assert not at.exception, f"After running pacing & monitoring: {[e.value for e in at.exception]}"
 
-    # Generate synthetic data for the Sandbox tab so its findings-by-error
-    # chart (the other wrapped chart in the app) also gets exercised.
-    generate_button = _find_button(at, "Generate sample campaign")
-    generate_button.click()
+    # Upload & Mapping: run the real-files QA & monitoring pipeline too, so
+    # the Pre-launch QA / Approval Queue tabs' charts/tables get exercised
+    # with an actual active run.
+    qa_run_button = _find_button(at, "Run QA & monitoring")
+    qa_run_button.click()
     at.run(timeout=60)
-    assert not at.exception, f"After generating sandbox sample data: {[e.value for e in at.exception]}"
+    assert not at.exception, f"After running QA & monitoring: {[e.value for e in at.exception]}"
 
 
-def test_home_cards_guided_demo_queue_and_copilot_quick_prompts(patched_file_uploader):
-    """Exercises the new UI-polish surface end to end: Home tab nav-hint
-    buttons, the sidebar's Guided Demo toggle + "Load demo data" (which runs
-    both agents without any file upload), approving/rejecting an item in
-    the Approval Queue cards, and a Copilot quick-prompt chip."""
+def test_home_cards_active_run_queue_and_copilot_quick_prompts(patched_file_uploader):
+    """Exercises the UI-polish surface end to end: Home tab nav-hint
+    buttons, creating an active run via the real-files upload flow,
+    approving/rejecting an item in the Approval Queue cards, and a Copilot
+    quick-prompt chip."""
     at = AppTest.from_file(APP_PATH)
     at.run(timeout=60)
     assert not at.exception
@@ -119,23 +133,7 @@ def test_home_cards_guided_demo_queue_and_copilot_quick_prompts(patched_file_upl
     at.run(timeout=60)
     assert not at.exception, f"After clicking Home's Pacing nav button: {[e.value for e in at.exception]}"
 
-    # Guided demo: toggle on, then "Load demo data" (QA full review + the
-    # sample pacing/monitoring data), then step through Next/Previous.
-    at.toggle(key="guided_demo_toggle").set_value(True)
-    at.run(timeout=60)
-    assert not at.exception, f"After enabling guided demo: {[e.value for e in at.exception]}"
-
-    _find_button(at, "Load demo data").click()
-    at.run(timeout=60)
-    assert not at.exception, f"After Load demo data: {[e.value for e in at.exception]}"
-
-    for _ in range(6):
-        next_buttons = [b for b in at.button if b.label == "Next ▶" and not b.disabled]
-        if not next_buttons:
-            break
-        next_buttons[0].click()
-        at.run(timeout=60)
-        assert not at.exception, f"After guided-demo Next: {[e.value for e in at.exception]}"
+    _create_active_run(at)
 
     # Approval Queue: approve one pending item and reject another, each with
     # a mandatory reason, via the card's text input + button.
@@ -186,13 +184,20 @@ QUICK_PROMPTS = [
 ]
 
 
-def _load_demo_data(at):
-    at.toggle(key="guided_demo_toggle").set_value(True)
+def _create_active_run(at):
+    """Drives the real 3-uploader flow (fed the bundled real client files by
+    patched_file_uploader) to produce an active QA run, then runs the
+    Pacing & Monitoring tab's own agent (fed a sample pacing workbook) — the
+    replacement for the old Guided-Demo "Load demo data" shortcut, now that
+    the dashboard never auto-loads anything."""
+    _find_button(at, "Run QA & monitoring").click()
     at.run(timeout=60)
-    assert not at.exception, f"After enabling guided demo: {[e.value for e in at.exception]}"
-    _find_button(at, "Load demo data").click()
+    assert not at.exception, f"After Run QA & monitoring: {[e.value for e in at.exception]}"
+
+    run_button = _find_button(at, "Run pacing & monitoring")
+    run_button.click()
     at.run(timeout=60)
-    assert not at.exception, f"After Load demo data: {[e.value for e in at.exception]}"
+    assert not at.exception, f"After Run pacing & monitoring: {[e.value for e in at.exception]}"
 
 
 def _last_assistant_message(at):
@@ -238,7 +243,7 @@ def test_all_five_quick_prompts_return_grounded_answers_via_local_fallback(
     at.run(timeout=60)
     assert not at.exception
 
-    _load_demo_data(at)
+    _create_active_run(at)
 
     for quick_prompt in QUICK_PROMPTS:
         buttons = [b for b in at.button if b.label == quick_prompt]
@@ -290,7 +295,7 @@ def test_summarise_quick_prompt_never_times_out_and_never_says_it_failed(
     at.run(timeout=60)
     assert not at.exception
 
-    _load_demo_data(at)
+    _create_active_run(at)
 
     buttons = [b for b in at.button if b.label == "Summarise today for my manager"]
     assert buttons, "Expected the 'Summarise today for my manager' quick-prompt chip"
@@ -326,7 +331,7 @@ def test_quick_prompt_answers_via_a_simulated_successful_agentcore_call(
     at.run(timeout=60)
     assert not at.exception
 
-    _load_demo_data(at)
+    _create_active_run(at)
 
     buttons = [b for b in at.button if b.label == "What needs my approval?"]
     assert buttons, "Expected the 'What needs my approval?' quick-prompt chip"

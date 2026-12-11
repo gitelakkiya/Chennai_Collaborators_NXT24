@@ -201,10 +201,7 @@ def grounded_reasoning(question: str, context: str | None = None) -> str:
 # has no way to see what's actually loaded in the dashboard right now.
 
 MAX_CONTEXT_CHARS = 12000
-NO_DATA_MESSAGE = (
-    "No data loaded yet — upload files in Upload & Mapping / Pacing & "
-    "Monitoring, or turn on Guided demo → Load demo data."
-)
+NO_DATA_MESSAGE = "No active run, upload files first."
 
 
 def _qa_fails_and_gaps(run_id: str) -> tuple[list[dict], list[dict]]:

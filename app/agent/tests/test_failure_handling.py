@@ -117,31 +117,66 @@ def test_log_audit_never_raises_when_dynamo_down(broken_dynamo):
     assert any(p["table_name"] == real_governance.AUDIT_TABLE for p in pending)
 
 
-# ---- Reset demo (item 5) ---------------------------------------------------
+# ---- Reset workspace / delete run ------------------------------------------
 
-def test_reset_demo_clears_queue_and_audit_and_records_itself(fake_dynamo):
+def test_reset_workspace_clears_queue_and_runs_but_keeps_the_audit_log(fake_dynamo):
     from specialists import provided_data
 
     provided_data.ingest_provided_files()
     real_governance.submit_all_proposals(actor="copilot")
     assert len(real_governance.list_queue()) > 0
-    assert len(real_governance.list_audit_log()) > 0
+    prior_audit_count = len(real_governance.list_audit_log())
+    assert prior_audit_count > 0
 
-    result = real_governance.reset_demo(actor="demo host")
+    result = real_governance.reset_workspace(actor="demo host")
     assert result["status"] == "ok"
     assert result["cleared_queue_items"] > 0
 
     assert real_governance.list_queue() == []
+    assert real_governance.list_runs() == []
     audit = real_governance.list_audit_log()
-    assert len(audit) == 1  # only the reset's own entry survives
-    assert audit[0]["decision"] == "reset_demo"
+    assert len(audit) == prior_audit_count + 1  # the reset adds one entry, nothing is removed
+    assert audit[0]["decision"] == "reset_workspace"
     assert audit[0]["actor"] == "demo host"
 
 
-def test_reset_demo_on_empty_state_still_records_the_reset(fake_dynamo):
-    result = real_governance.reset_demo(actor="demo host")
+def test_reset_workspace_on_empty_state_still_records_the_reset(fake_dynamo):
+    result = real_governance.reset_workspace(actor="demo host")
     assert result["status"] == "ok"
     assert result["cleared_queue_items"] == 0
     audit = real_governance.list_audit_log()
     assert len(audit) == 1
-    assert audit[0]["decision"] == "reset_demo"
+    assert audit[0]["decision"] == "reset_workspace"
+
+
+def test_delete_run_removes_results_and_pending_queue_items_but_keeps_audit_log(fake_dynamo):
+    from specialists import provided_data
+
+    provided_data.ingest_provided_files(run_id="run-a")
+    real_governance.submit_all_proposals(actor="copilot", run_id="run-a")
+    queue_before = real_governance.list_queue(run_id="run-a")
+    assert queue_before
+
+    result = real_governance.delete_run("run-a", actor="demo host")
+    assert result["status"] == "ok"
+    assert result["cleared_pending_queue_items"] == len(queue_before)
+
+    assert real_governance.list_queue(run_id="run-a") == []
+    audit = real_governance.list_audit_log()
+    assert any(a["decision"] == "delete_run" and a.get("run_id") == "run-a" for a in audit)
+
+
+def test_delete_run_keeps_a_decided_item_but_still_removes_it_from_the_pending_filter(fake_dynamo):
+    from specialists import provided_data
+
+    provided_data.ingest_provided_files(run_id="run-b")
+    real_governance.submit_all_proposals(actor="copilot", run_id="run-b")
+    pending = real_governance.list_queue(run_id="run-b", status=real_governance.STATUS_PENDING)
+    assert pending
+    real_governance.decide(pending[0]["queue_id"], True, "approved for test", actor="reviewer")
+
+    real_governance.delete_run("run-b", actor="demo host")
+
+    remaining = real_governance.list_queue(run_id="run-b")
+    assert all(i["status"] != real_governance.STATUS_PENDING for i in remaining)
+    assert any(i["queue_id"] == pending[0]["queue_id"] for i in remaining)
