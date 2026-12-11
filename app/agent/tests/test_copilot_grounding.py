@@ -159,6 +159,22 @@ def test_grounded_lookup_uses_the_given_context_without_rebuilding_it(monkeypatc
     assert "MARKER-CONTEXT-ABC" in _CapturingAgent.last_prompt
 
 
+# ---- _money_at_risk never raises on malformed expected_impact -------------
+
+@pytest.mark.parametrize("expected_impact", ["", ",", ".", "abc", None])
+def test_money_at_risk_returns_zero_instead_of_raising(expected_impact):
+    assert grounded_chat._money_at_risk({"expected_impact": expected_impact}) == 0.0
+
+
+def test_money_at_risk_parses_a_well_formed_amount():
+    assert grounded_chat._money_at_risk({"expected_impact": "€1,234.50"}) == 1234.50
+
+
+def test_money_at_risk_handles_a_missing_item_without_raising():
+    assert grounded_chat._money_at_risk(None) == 0.0
+    assert grounded_chat._money_at_risk({}) == 0.0
+
+
 # ---- deterministic summary + time-capped Haiku polish ---------------------
 
 def test_deterministic_summary_has_counts_and_top_issue_by_money_at_risk(fake_dynamo):

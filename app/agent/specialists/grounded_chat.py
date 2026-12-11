@@ -338,10 +338,18 @@ def build_active_context(qa_run_id: str) -> str:
 # ---- Deterministic "summarise today" + a best-effort Haiku polish --------
 
 def _money_at_risk(item: dict) -> float:
+    """Best-effort parse of a dollar amount out of a free-text
+    expected_impact string. Never raises — a missing/malformed amount (e.g.
+    "", ",", ".", "abc") just sorts as 0.0 instead of crashing the caller."""
     import re
 
-    m = re.search(r"[\d,]+\.?\d*", str(item.get("expected_impact", "")))
-    return float(m.group().replace(",", "")) if m else 0.0
+    m = re.search(r"\d[\d,]*(?:\.\d+)?", str(item.get("expected_impact", "") if item else ""))
+    if not m:
+        return 0.0
+    try:
+        return float(m.group().replace(",", ""))
+    except ValueError:
+        return 0.0
 
 
 def build_deterministic_summary(qa_run_id: str) -> str:

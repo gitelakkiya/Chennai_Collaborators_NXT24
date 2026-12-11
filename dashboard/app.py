@@ -1568,16 +1568,13 @@ with _tab_map[TAB_QUEUE]:
                 "Status", _statuses, default=_statuses,
                 format_func=lambda s: f"{s} ({sum(1 for i in queue if i['status'] == s)})")
 
-            def _money_at_risk(item):
-                import re
-                m = re.search(r"[\d,]+\.?\d*", str(item.get("expected_impact", "")))
-                return float(m.group().replace(",", "")) if m else 0.0
+            from specialists.grounded_chat import _money_at_risk
 
             severity_rank = {"Senior approval required": 0, "Standard": 1}
             pending = sorted(
                 [i for i in pending_all if i["source"] in picked_sources and i["risk_tier"] in picked_tiers
                  and i["status"] in picked_statuses],
-                key=lambda i: (severity_rank.get(i["risk_tier"], 2), -_money_at_risk(i)),
+                key=lambda i: (severity_rank.get(i.get("risk_tier"), 2), -_money_at_risk(i)),
             )
             decided = [i for i in decided_all if i["source"] in picked_sources and i["risk_tier"] in picked_tiers
                        and i["status"] in picked_statuses]
