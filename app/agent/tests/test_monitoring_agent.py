@@ -244,3 +244,91 @@ def test_monitoring_recommendation_to_queue_to_decision_to_audit_log(fake_dynamo
     decision_entry = next(a for a in audit if a["decision"] == real_governance.STATUS_APPROVED)
     assert decision_entry["finding_id"] == queue_item["queue_id"]
     assert decision_entry["reason"] == "Confirmed, raising cap."
+
+
+# ---- Money-at-risk breakdown: dedup across Pacing/Monitoring, QA deltas ---
+
+def test_overspend_risk_incident_labeled_distinctly_from_daily_spend_spike():
+    """Regression for a mislabeling bug: a pacing-derived overspend-risk row
+    must not be labeled "spend_spike" (the real daily-level detector's
+    type) — the two need distinct labels so a combined breakdown can tell
+    them apart."""
+    setup = pd.DataFrame([{
+        "account": "FastBurn", "platform": "DV360", "start_date": date(2026, 1, 1),
+        "end_date": date(2026, 1, 10), "total_budget": 1000.0,
+    }])
+    spend = pd.DataFrame([
+        {"market": "SE", "day": date(2026, 1, d), "account": "FastBurn", "cost": 400.0, "platform": "DV360"}
+        for d in range(1, 4)
+    ])
+    pacing = agency_pacing.compute_pacing_table(setup, spend, as_of=date(2026, 1, 3))
+    incidents = monitoring.build_underdelivery_incidents(pacing["rows"])
+    assert len(incidents) == 1
+    assert incidents[0]["anomaly_type"] == "overspend_risk"
+
+
+def test_money_at_risk_breakdown_dedups_pacing_and_monitoring_for_same_io():
+    """A row that's both Over/Underpacing (a "Pacing" recommendation) and
+    therefore also surfaced via build_underdelivery_incidents (a
+    "Monitoring" incident) is the same dollar risk told twice — the
+    breakdown must list both for transparency but count the money only
+    once."""
+    setup = pd.DataFrame([{
+        "account": "SlowBurn", "platform": "DV360", "start_date": date(2026, 1, 1),
+        "end_date": date(2026, 1, 10), "total_budget": 1000.0,
+    }])
+    spend = pd.DataFrame([
+        {"market": "SE", "day": date(2026, 1, d), "account": "SlowBurn", "cost": 20.0, "platform": "DV360"}
+        for d in range(1, 7)
+    ])
+    pacing = agency_pacing.compute_pacing_table(setup, spend, as_of=date(2026, 1, 6))
+    incidents = monitoring.build_underdelivery_incidents(pacing["rows"])
+
+    entries = monitoring.build_money_at_risk_breakdown([], pacing["rows"], incidents)
+    sources = {e["source"] for e in entries}
+    assert sources == {"Pacing", "Monitoring"}
+
+    pacing_entry = next(e for e in entries if e["source"] == "Pacing")
+    monitoring_entry = next(e for e in entries if e["source"] == "Monitoring")
+    assert pacing_entry["counted"] is True
+    assert monitoring_entry["counted"] is False
+    assert pacing_entry["amount"] == monitoring_entry["amount"]
+
+    # The duplicate is listed but not summed — the same risk counted once.
+    assert monitoring.money_at_risk_total(entries) == pacing_entry["amount"]
+
+
+def test_money_at_risk_breakdown_counts_non_overlapping_monitoring_incident():
+    """A genuine daily spend-spike incident (not derived from an
+    Over/Underpacing pacing row) has no Pacing counterpart to dedup
+    against, so it must be counted."""
+    rows = [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 100.0, "platform": "DV360"}
+            for d in range(1, 8)]
+    rows += [{"market": "SE", "day": date(2026, 1, d), "account": "Acme", "cost": 400.0, "platform": "DV360"}
+             for d in (8, 9)]
+    incidents = monitoring.detect_monitoring_anomalies([_campaign()], _perf(rows), AS_OF)
+
+    entries = monitoring.build_money_at_risk_breakdown([], [], incidents)
+    assert all(e["counted"] for e in entries)
+    assert monitoring.money_at_risk_total(entries) == sum(e["amount"] for e in entries)
+
+
+def test_money_at_risk_breakdown_qa_uses_delta_not_full_budget():
+    """A QA budget-mismatch fail (expected/actual are the full planned vs
+    actual budget figures) must contribute only the difference between
+    them, never either full number — avoiding a "full spend counted
+    instead of the over/under amount" bug."""
+    qa_fails = [{"rule_id": 10, "io_id": "IO-1", "expected": "5000", "actual": "4500"}]
+    entries = monitoring.build_money_at_risk_breakdown(qa_fails, [], [])
+    assert len(entries) == 1
+    assert entries[0]["source"] == "QA"
+    assert entries[0]["amount"] == 500.0  # the delta, not 5000 or 4500
+    assert entries[0]["counted"] is True
+
+
+def test_money_at_risk_breakdown_skips_qa_fails_without_parseable_currency():
+    """A QA fail whose expected/actual are non-money text (e.g. a status
+    or setting name) must not be guessed at as a dollar amount."""
+    qa_fails = [{"rule_id": 9, "io_id": "IO-2", "expected": "Active", "actual": "Paused"}]
+    entries = monitoring.build_money_at_risk_breakdown(qa_fails, [], [])
+    assert entries == []

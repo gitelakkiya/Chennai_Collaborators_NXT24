@@ -264,7 +264,15 @@ def build_underdelivery_incidents(pacing_rows: list[dict]) -> list[dict]:
     for r in pacing_rows:
         if not (r.get("underdelivery_risk") or r.get("overspend_risk")):
             continue
-        atype = "underdelivery" if r.get("underdelivery_risk") else "spend_spike"
+        # Was wrongly labeled "spend_spike" — that's the real daily-level
+        # detector's type (detect_monitoring_anomalies, above), a different
+        # signal with a different formula. Reusing its name here made a
+        # pacing-derived overspend-risk incident indistinguishable from a
+        # genuine daily spend spike, which is exactly what let the same
+        # IO's risk get double-counted in a combined money-at-risk total
+        # (see build_money_at_risk_breakdown's dedup, which relies on this
+        # label to tell the two apart).
+        atype = "underdelivery" if r.get("underdelivery_risk") else "overspend_risk"
         shortfall = (r["total_budget"] - r["projected_spend"]) if r.get("projected_spend") is not None else None
         money_at_risk = abs(shortfall) if shortfall is not None else 0.0
         incidents.append({
@@ -282,6 +290,85 @@ def build_underdelivery_incidents(pacing_rows: list[dict]) -> list[dict]:
     return incidents
 
 
+# ---- Money-at-risk breakdown (dedups QA/Pacing/Monitoring, N11 ask) -------
+
+def _parse_currency(value) -> float | None:
+    """Only a plain number/currency string becomes a dollar amount — text
+    like "Active" or "Amount (currency)" (QA's expected/actual for non-money
+    rules) returns None rather than a bogus parse."""
+    import re
+
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not re.fullmatch(r"-?\$?[\d,]+(?:\.\d+)?", s):
+        return None
+    try:
+        return float(s.replace("$", "").replace(",", ""))
+    except ValueError:
+        return None
+
+
+def build_money_at_risk_breakdown(qa_fails: list[dict], pacing_rows: list[dict],
+                                   incidents: list[dict]) -> list[dict]:
+    """One entry per source (QA / Pacing / Monitoring) that actually has a
+    dollar amount, each carrying its own formula for transparency. Dedups
+    Pacing and Monitoring on the same (account, platform): a pacing row's
+    Over/Underpacing risk and its corresponding build_underdelivery_incidents
+    incident are the same risk counted twice (one "Pacing" recommendation,
+    one "Monitoring" incident) — the Monitoring copy is kept in the
+    breakdown for transparency but marked counted=False so it isn't
+    double-summed. QA entries only ever contribute abs(expected-actual)
+    computed from parseable currency, never a raw full budget/spend figure."""
+    entries = []
+    pacing_keys = set()
+
+    for r in pacing_rows:
+        if r.get("status") not in ("Overpacing", "Underpacing"):
+            continue
+        total_budget, projected_spend = r.get("total_budget"), r.get("projected_spend")
+        if total_budget is None or projected_spend is None:
+            continue
+        key = (str(r.get("account") or "").lower(), str(r.get("platform") or "").lower())
+        pacing_keys.add(key)
+        entries.append({
+            "source": "Pacing", "io": r.get("io_id") or r.get("account"),
+            "amount": round(abs(total_budget - projected_spend), 2),
+            "formula": "abs(Total Budget − Projected end-of-flight spend)",
+            "counted": True,
+        })
+
+    for inc in incidents:
+        key = (str(inc.get("account") or "").lower(), str(inc.get("platform") or "").lower())
+        dup = inc.get("anomaly_type") in ("underdelivery", "overspend_risk") and key in pacing_keys
+        entries.append({
+            "source": "Monitoring", "io": inc.get("io_id") or inc.get("account"),
+            "amount": round(inc.get("money_at_risk") or 0.0, 2),
+            "formula": inc.get("money_at_risk_formula") or "",
+            "counted": not dup,
+            **({"reason": "Already counted under Pacing for the same account/platform"} if dup else {}),
+        })
+
+    for f in qa_fails:
+        expected, actual = _parse_currency(f.get("expected")), _parse_currency(f.get("actual"))
+        if expected is None or actual is None:
+            continue
+        entries.append({
+            "source": "QA", "io": f.get("io_id") or f.get("mp_row_id"),
+            "amount": round(abs(expected - actual), 2),
+            "formula": "abs(expected − actual), rule {}".format(f.get("rule_id")),
+            "counted": True,
+        })
+
+    return entries
+
+
+def money_at_risk_total(entries: list[dict]) -> float:
+    """Sum of only the entries not flagged as a duplicate of another
+    source's same-account/platform risk."""
+    return round(sum(e["amount"] for e in entries if e.get("counted")), 2)
+
+
 # ---- Recommendations (deterministic cause + action; LLM only phrases) -----
 
 _CAUSE_AND_ACTION = {
@@ -295,6 +382,9 @@ _CAUSE_AND_ACTION = {
     "underdelivery": lambda inc: (
         "Likely cause: daily budget or bid is too low to spend the planned budget by the flight end date.",
         f"Raise {inc['account']}'s daily budget to land on budget by the flight end date."),
+    "overspend_risk": lambda inc: (
+        "Likely cause: daily budget or bid is too high, projected to overshoot the flight's total budget.",
+        f"Lower {inc['account']}'s daily budget to land on budget by the flight end date."),
     "tracking_failure": lambda inc: (
         "Likely cause: the conversion tag/Floodlight stopped firing while clicks kept coming in.",
         f"Check the conversion tag/Floodlight on {inc['account']} since {inc['first_date']}."),

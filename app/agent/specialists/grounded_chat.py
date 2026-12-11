@@ -370,7 +370,7 @@ def build_deterministic_summary(qa_run_id: str) -> str:
     top_issues = sorted(incidents, key=lambda i: -(i.get("money_at_risk") or 0))[:3]
 
     lines = [
-        f"QA: {len(fails)} fail(s), {len(gap_summary)} rule(s) with data gaps.",
+        f"QA: {len(fails)} fail(s), {len(gap_summary)} rule(s) N/A (field not present in the provided files).",
         f"Pacing & Monitoring: {len(pacing_rows)} campaign(s) tracked, "
         f"{len(incidents)} incident(s) (High {high} / Medium {medium} / Low {low}).",
         f"Approvals: {pending} pending, {approved} approved, {rejected} rejected.",

@@ -47,6 +47,13 @@ _GREEN_KEYWORDS = ("pass", "on track", "on pace", "low", "approved", "good", "li
 _GREY_KEYWORDS = ("can't check", "cant check", "not started", "flight ended",
                    "data gap", "no run", "not run", "n/a", "none")
 
+# Label + tooltip for the "cant_check" QA status everywhere it's shown — a
+# rule the checklist genuinely can't evaluate given the files provided (not
+# a failure, not a data quality issue). Label only, per the ask: the
+# underlying "cant_check" status/logic is untouched.
+NA_LABEL = "N/A"
+NA_TOOLTIP = "Rule could not be checked: field not present in the provided files"
+
 
 def severity_color(label: str) -> str:
     """Red / amber / green / grey for any status or severity label used
@@ -423,6 +430,19 @@ TAB_QUEUE = "Approval Queue"
 TAB_AUDIT = "Audit Log"
 TAB_EVAL = "Evaluation"
 TAB_CHAT = "Copilot"
+def _format_money_at_risk_breakdown(entries: list[dict]) -> str:
+    """Multi-line, hover-friendly text: each item's source, IO, amount, and
+    formula — duplicates are shown but marked as not counted, so the
+    tooltip itself explains why the total isn't a naive sum of every row."""
+    if not entries:
+        return "No money-at-risk items for the active run."
+    lines = []
+    for e in entries:
+        tag = "" if e.get("counted") else " (not counted — duplicate)"
+        lines.append(f"[{e['source']}] {e.get('io') or '-'}: {e['amount']:,.2f}{tag} — {e['formula']}")
+    return "\n".join(lines)
+
+
 def _global_kpi_strip() -> None:
     """QA issues, monitoring incidents, items awaiting approval, money at
     risk, and when the agents last ran — one consistent strip, shown below
@@ -434,16 +454,23 @@ def _global_kpi_strip() -> None:
         qa_fail_count = int(conn.execute(
             "SELECT COUNT(*) AS n FROM provided_qa_findings WHERE run_id = ? AND status = 'fail'", [run_id]
         ).fetchdf().iloc[0]["n"])
+        qa_fails = conn.execute(
+            "SELECT * FROM provided_qa_findings WHERE run_id = ? AND status = 'fail'", [run_id]
+        ).fetchdf().to_dict("records")
     except Exception:
         qa_fail_count = 0
+        qa_fails = []
     conn.close()
 
     pacing_result = st.session_state.get("pacing_agent_result")
     incidents = pacing_result.get("incidents", []) if pacing_result else []
+    pacing_rows = pacing_result.get("rows", []) if pacing_result else []
     high = sum(1 for i in incidents if i["severity"] == "High")
     medium = sum(1 for i in incidents if i["severity"] == "Medium")
     low = sum(1 for i in incidents if i["severity"] == "Low")
-    money_at_risk = sum(i.get("money_at_risk") or 0 for i in incidents)
+    money_at_risk_entries = monitoring_agent.build_money_at_risk_breakdown(qa_fails, pacing_rows, incidents)
+    money_at_risk = monitoring_agent.money_at_risk_total(money_at_risk_entries)
+    money_at_risk_help = _format_money_at_risk_breakdown(money_at_risk_entries)
 
     try:
         # QA proposals are queued under the active run; pacing/monitoring
@@ -465,7 +492,7 @@ def _global_kpi_strip() -> None:
         k1.metric("QA issues", qa_fail_count)
         k2.metric("Monitoring incidents (H/M/L)", f"{high}/{medium}/{low}")
         k3.metric("Awaiting approval", awaiting)
-        k4.metric("Money at risk", f"{money_at_risk:,.0f}")
+        k4.metric("Money at risk", f"{money_at_risk:,.0f}", help=money_at_risk_help)
         k5.metric("Last run", last_run)
 
 
@@ -924,7 +951,7 @@ with _tab_map[TAB_QA]:
         t1, t2, t3, t4 = st.columns(4)
         t1.metric("Fails", len(fails))
         t2.metric("Passes", len(passes))
-        t3.metric("Data gaps", len(gap_groups))
+        t3.metric(NA_LABEL, len(gap_groups), help=NA_TOOLTIP)
         t4.metric("Unmatched lines", len(unmatched_lines))
 
         # ---- 1. Fails first, as the headline — one card per rule, all affected
@@ -962,18 +989,18 @@ with _tab_map[TAB_QA]:
 
         st.divider()
 
-        # ---- 2. Data gaps, collapsed by rule ----
-        st.subheader(f"🟡 Data gaps — {len(gap_groups)} rule(s) can't be checked yet")
+        # ---- 2. N/A (cant_check), collapsed by rule ----
+        st.subheader(f"🟡 {NA_LABEL} — {len(gap_groups)} rule(s) can't be checked yet", help=NA_TOOLTIP)
         st.caption("What extra data would unlock each of these checks, grouped once per rule rather than once per line.")
         if not unmatched_lines.empty:
             st.warning(
                 f"{len(unmatched_lines)} purchased line(s) have no matched DSP record at all "
                 f"({', '.join(unmatched_lines['mp_row_id'])}) — all rules are blocked for those "
                 "lines for that reason alone. See \"Unmatched lines\" above and the match table "
-                "below, not the rule-by-rule gaps here."
+                f"below, not the rule-by-rule {NA_LABEL} here."
             )
         if gap_groups.empty:
-            st.success("No data gaps on matched lines — every rule had enough information to evaluate.")
+            st.success(f"No {NA_LABEL} rules on matched lines — every rule had enough information to evaluate.")
         else:
             gap_groups["applies_to"] = gap_groups["lines_affected"].apply(
                 lambda n: f"all {lines_matched} matched lines" if n == lines_matched else f"{n} of {lines_matched} matched lines"
@@ -1022,13 +1049,14 @@ with _tab_map[TAB_QA]:
         _qa_dl1, _qa_dl2 = st.columns(2)
         _qa_excel_bytes = _run_safely(
             _sheets_to_excel_bytes,
-            {"Fails": fails, "Data Gaps": gap_groups, "Passes": passes, "Match Table": matches},
+            {"Fails": fails, NA_LABEL: gap_groups, "Passes": passes, "Match Table": matches},
             friendly="Could not build the Excel report.",
         )
         if _qa_excel_bytes is not None:
             _qa_dl1.download_button(
-                "⬇️ Excel report (Fails / Data Gaps / Passes / Match Table)", _qa_excel_bytes,
+                f"⬇️ Excel report (Fails / {NA_LABEL} / Passes / Match Table)", _qa_excel_bytes,
                 file_name=f"qa_report_{_run_id}.xlsx",
+                help=NA_TOOLTIP,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         _qa_dl2.download_button(
@@ -1226,7 +1254,18 @@ with _tab_map[TAB_MONITOR]:
         high = sum(1 for i in incidents if i["severity"] == "High")
         medium = sum(1 for i in incidents if i["severity"] == "Medium")
         low = sum(1 for i in incidents if i["severity"] == "Low")
-        money_at_risk_total = sum(i.get("money_at_risk") or 0 for i in incidents)
+        try:
+            _conn_for_breakdown = get_conn()
+            _qa_fails_for_breakdown = _conn_for_breakdown.execute(
+                "SELECT * FROM provided_qa_findings WHERE run_id = ? AND status = 'fail'", [_active_run_id()]
+            ).fetchdf().to_dict("records")
+            _conn_for_breakdown.close()
+        except Exception:
+            _qa_fails_for_breakdown = []
+        money_at_risk_entries = monitoring_agent.build_money_at_risk_breakdown(
+            _qa_fails_for_breakdown, rows, incidents)
+        money_at_risk_sum = monitoring_agent.money_at_risk_total(money_at_risk_entries)
+        money_at_risk_help = _format_money_at_risk_breakdown(money_at_risk_entries)
         _mon_proposals_preview = real_governance.build_monitoring_agent_proposals("pacing-agent", monitoring_recs)
         _mon_queue_now = {q["queue_id"]: q for q in real_governance.list_queue(run_id="pacing-agent")}
         awaiting_approval = sum(
@@ -1244,7 +1283,7 @@ with _tab_map[TAB_MONITOR]:
         kpi1, kpi2, kpi3, kpi4 = st.columns(4)
         kpi1.metric("Campaigns monitored", len(rows))
         kpi2.metric("Incidents (High/Med/Low)", f"{high}/{medium}/{low}")
-        kpi3.metric("Money at risk", f"{money_at_risk_total:,.2f}")
+        kpi3.metric("Money at risk", f"{money_at_risk_sum:,.2f}", help=money_at_risk_help)
         kpi4.metric("Awaiting approval", awaiting_approval)
 
         if result["skipped"]:
