@@ -85,6 +85,12 @@ CANONICAL_SCHEMAS = {
         # Performance sheets carry it (see agency_pacing._join_key).
         "io_id": {"required": False, "aliases": [
             "io id", "insertion order id", "campaign id", "id", "line item id", "order id"]},
+        # The full IO/line-item name — not used for joining within this
+        # file (io_id already is), but needed to join against an external
+        # report that uses a different IO number/name scheme entirely (see
+        # specialists/performance_report.py's IO-number + format join key).
+        "io_name": {"required": False, "aliases": [
+            "io name", "insertion order name", "line item name", "line item"]},
         "platform": {"required": False, "aliases": ["platform", "channel", "dsp", "media"]},
         "market": {"required": False, "aliases": ["market", "country", "region"]},
         "brand": {"required": False, "aliases": ["brand"]},

@@ -16,7 +16,7 @@ from db import get_conn, init_schema
 from specialists import (
     provided_data, real_governance,
     evaluation_real, column_mapping, generic_pipeline, agency_pacing,
-    monitoring_agent, pacing_monitoring_store,
+    monitoring_agent, pacing_monitoring_store, performance_report,
 )
 
 # dataviz palette (references/palette.md) - fixed categorical slots, never cycled
@@ -1059,6 +1059,11 @@ with _tab_map[TAB_MONITOR]:
             "Spend file (optional — only if Setup and Spend are two separate files)",
             type=EXCEL_TYPES, key="pacing_secondary_upload")
 
+    raw_report_upload = st.file_uploader(
+        "DV360 summary performance report (optional, e.g. Raw report.xlsx) — "
+        "cross-checks eCPM/CTR/CPC/CPA vs. goal and coverage against the pacing sheet above",
+        type=EXCEL_TYPES, key="raw_report_upload")
+
     # If the uploaded file's header row carries a live =TODAY() cell, default
     # "as of" to that cell's cached value minus a day (the file's own
     # reporting date) instead of today-1 — once per distinct upload, so it
@@ -1329,6 +1334,87 @@ with _tab_map[TAB_MONITOR]:
                 st.success("No spend anomalies detected.")
             else:
                 st.dataframe(pd.DataFrame(result["anomalies"]), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("📑 DV360 performance report cross-check (optional)")
+            if raw_report_upload is None:
+                st.caption("Upload a DV360 summary performance report above to cross-check eCPM/CTR/CPC/CPA "
+                           "vs. goal and coverage against the pacing sheet.")
+            else:
+                report_data = _run_safely(
+                    performance_report.parse_raw_report_bytes, raw_report_upload.getvalue(), raw_report_upload.name,
+                    friendly="Could not read the uploaded performance report.")
+                if report_data is not None:
+                    st.caption(f"Report Time: {report_data.get('report_time') or '—'} · "
+                               f"Date Range: {report_data.get('date_range_start')} to "
+                               f"{report_data.get('date_range_end')} (sheet '{report_data['sheet_used']}')")
+
+                    kpi_rows = performance_report.compute_kpis(report_data["rows"])
+                    setup_rows_for_report = (
+                        agency_pacing.normalize_setup(setup_canonical) if setup_canonical is not None else [])
+                    join = performance_report.join_with_pacing_setup(kpi_rows, setup_rows_for_report)
+
+                    if join["matched"]:
+                        st.caption("Joined on IO number + format (names differ between the report and the "
+                                   "pacing sheet) — join key(s) used: " +
+                                   ", ".join(m["join_key"] for m in join["matched"]))
+                    else:
+                        st.info("No IOs could be joined between the report and the pacing sheet.")
+
+                    kpi_table = pd.DataFrame([{
+                        "Join key": m["join_key"], "Account": m["setup"]["account"],
+                        "IO (report)": m["report"]["io_full_name"],
+                        "Goal": (f"{m['report']['goal_type']} {m['report']['goal_value']}"
+                                 if m["report"].get("goal_type") else "-"),
+                        "eCPM": m["report"]["ecpm"],
+                        "vs Goal": (f"{m['report']['ecpm_vs_goal_pct']}%"
+                                    if m["report"].get("ecpm_vs_goal_pct") is not None else "-"),
+                        "Status": m["report"].get("ecpm_status") or "-",
+                        "CTR %": m["report"]["ctr_pct"], "CPC": m["report"]["cpc"], "CPA": m["report"]["cpa"],
+                        "View-through note": "Yes" if m["report"]["view_through_note"] else "-",
+                    } for m in join["matched"]])
+                    if not kpi_table.empty:
+                        st.dataframe(kpi_table, use_container_width=True, hide_index=True)
+
+                    if join["missing_from_report"]:
+                        st.warning("In the pacing sheet but missing from the report: " +
+                                   ", ".join(m["join_key"] for m in join["missing_from_report"]))
+                    if join["missing_from_pacing"]:
+                        st.warning("In the report but missing from the pacing sheet: " +
+                                   ", ".join(m["join_key"] for m in join["missing_from_pacing"]))
+
+                    # Re-run the existing, unmodified pacing formula with the
+                    # report's own spend/date — only when it's actually newer
+                    # than the pacing sheet's own as-of.
+                    report_end = report_data.get("date_range_end")
+                    if report_end is not None and result.get("as_of") is not None and report_end > result["as_of"]:
+                        st.markdown(f"**Report spend is newer than the pacing sheet's as-of ({result['as_of']})** "
+                                    f"— pacing recomputed as of {report_end} using the report's spend:")
+                        compare_rows = []
+                        for m in join["matched"]:
+                            old_row = next(
+                                (r for r in rows if str(r.get("io_id")) == str(m["setup"].get("io_id"))), None)
+                            new_row = performance_report.pacing_with_report_spend(m["setup"], m["report"], report_end)
+                            old_spend = old_row.get("spend_till_date") if old_row else None
+                            new_spend = new_row.get("spend_till_date")
+                            compare_rows.append({
+                                "Join key": m["join_key"], "Account": m["setup"]["account"],
+                                "Spend (pacing sheet)": old_spend, "Spend (report)": new_spend,
+                                "Difference": (round(new_spend - old_spend, 2)
+                                               if old_spend is not None and new_spend is not None else None),
+                                "Pacing (as of report date)": new_row.get("pacing"),
+                                "Status (as of report date)": new_row.get("status"),
+                            })
+                        st.dataframe(pd.DataFrame(compare_rows), use_container_width=True, hide_index=True)
+
+                    for m in join["matched"]:
+                        if m["report"].get("view_through_note"):
+                            st.caption(f"ℹ️ {m['join_key']}: conversions ({m['report']['conversions']:.0f}) > "
+                                       f"clicks ({m['report']['clicks']:.0f}) — likely view-through conversions "
+                                       "(note, not an anomaly).")
+
+                    st.markdown("**Daily spend & anomaly detection**")
+                    st.info("Needs a daily report (by date)")
 
             st.divider()
             st.subheader(f"🚨 Monitoring & Action Feed — {len(incidents)} incident(s)")

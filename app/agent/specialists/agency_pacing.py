@@ -257,7 +257,7 @@ def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
         spend_to_date = (normalization.parse_currency(r.get("spend_to_date"))["amount"]
                          if "spend_to_date" in setup_df.columns else None)
         rows.append({
-            "account": r.get("account"), "io_id": _opt(r.get("io_id")),
+            "account": r.get("account"), "io_id": _opt(r.get("io_id")), "io_name": _opt(r.get("io_name")),
             "platform": _opt(r.get("platform")), "market": _opt(r.get("market")), "brand": _opt(r.get("brand")),
             "start_date": start, "end_date": end, "total_budget": budget,
             "target_cpa": normalization.parse_currency(r.get("target_cpa"))["amount"],
