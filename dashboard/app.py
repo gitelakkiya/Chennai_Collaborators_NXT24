@@ -1059,9 +1059,24 @@ with _tab_map[TAB_MONITOR]:
             "Spend file (optional — only if Setup and Spend are two separate files)",
             type=EXCEL_TYPES, key="pacing_secondary_upload")
 
+    # If the uploaded file's header row carries a live =TODAY() cell, default
+    # "as of" to that cell's cached value minus a day (the file's own
+    # reporting date) instead of today-1 — once per distinct upload, so it
+    # never fights a date the user has since edited by hand.
+    pacing_report_date = None
+    if pacing_primary_upload is not None:
+        _file_identity = (pacing_primary_upload.name, pacing_primary_upload.size)
+        pacing_report_date = agency_pacing.detect_report_date_from_header(
+            pacing_primary_upload.getvalue(), pacing_primary_upload.name)
+        if pacing_report_date is not None and st.session_state.get("pacing_report_date_for") != _file_identity:
+            st.session_state["pacing_as_of"] = pacing_report_date
+            st.session_state["pacing_report_date_for"] = _file_identity
+
     pacing_as_of = st.date_input(
         "Reporting date (\"as of\") — defaults to yesterday", value=date.today() - timedelta(days=1),
         key="pacing_as_of")
+    if pacing_report_date is not None and pacing_as_of == pacing_report_date:
+        st.caption(f"As of: {pacing_report_date} (from file)")
 
     classified = None
     setup_canonical, spend_canonical, tracker_df, incidents_df = None, None, None, None
@@ -1080,7 +1095,10 @@ with _tab_map[TAB_MONITOR]:
             if classified["setup"] is None:
                 st.warning("Could not find a Setup sheet in the upload (needs at least Campaign/Start/End/Budget "
                            "columns) — you can still add campaigns manually below.")
-            elif setup_canonical is None:
+            else:
+                st.caption(f"ℹ️ Using sheet '{classified['setup']['sheet_used']}' for Setup "
+                           f"({classified['setup']['row_count']} row(s)).")
+            if classified["setup"] is not None and setup_canonical is None:
                 st.markdown("**Setup sheet column mapping** (unsure about some required fields — confirm below):")
                 setup_mapping = _mapping_editor("pacing_setup", classified["setup"], "pacing-setup")
                 setup_canonical = (column_mapping.apply_mapping(classified["setup"]["dataframe"], setup_mapping)
@@ -1213,7 +1231,8 @@ with _tab_map[TAB_MONITOR]:
         )
 
         st.divider()
-        st.subheader(f"📊 Pacing — as of {result['as_of']}")
+        _as_of_suffix = " (from file)" if pacing_report_date is not None and result["as_of"] == pacing_report_date else ""
+        st.subheader(f"📊 Pacing — as of {result['as_of']}{_as_of_suffix}")
         if result.get("joined_on"):
             st.caption(f"Joined on: {result['joined_on']}")
 
@@ -1304,7 +1323,9 @@ with _tab_map[TAB_MONITOR]:
             st.divider()
             st.subheader(f"📈 Anomaly detection (real daily spend) — {len(result['anomalies'])} finding(s)")
             st.caption("Spike/drop vs. each account+platform's own trailing rolling baseline — no synthetic data.")
-            if not result["anomalies"]:
+            if not result["anomalies"] and result.get("is_snapshot_file"):
+                st.info("Not available: snapshot file (no daily data)")
+            elif not result["anomalies"]:
                 st.success("No spend anomalies detected.")
             else:
                 st.dataframe(pd.DataFrame(result["anomalies"]), use_container_width=True, hide_index=True)
@@ -1368,7 +1389,10 @@ with _tab_map[TAB_MONITOR]:
                 _campaign_daily = (agency_pacing._spend_for(_daily, _pick[0], _pick[1])
                                     if _daily is not None and not _daily.empty else None)
                 if _campaign_daily is None or _campaign_daily.empty:
-                    st.info("No daily performance data for this campaign to chart.")
+                    if result.get("is_snapshot_file"):
+                        st.info("Not available: snapshot file (no daily data)")
+                    else:
+                        st.info("No daily performance data for this campaign to chart.")
                 else:
                     def _render_cumulative_chart():
                         metrics = monitoring_agent.compute_daily_metrics(_campaign_daily).sort_values("day")

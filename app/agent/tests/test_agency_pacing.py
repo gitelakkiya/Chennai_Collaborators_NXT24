@@ -6,6 +6,7 @@ data-source interface (sheet auto-detection), and tracker-sheet
 validation.
 """
 import io
+import os
 from datetime import date
 
 import pandas as pd
@@ -523,6 +524,66 @@ def test_underdelivery_and_overspend_risk_flags():
     assert row["status"] == "Underpacing"
     assert row["underdelivery_risk"] is True
     assert row["overspend_risk"] is False
+
+
+PACING_SHEET_TEST_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "..", "..", "agentcore", "data", "provided", "Pacing Sheet_Test.xlsx")
+
+
+def test_real_pacing_sheet_test_file_maps_and_computes_correctly():
+    """Regression for a real organiser file (Pacing Sheet_Test.xlsx):
+    'Flight Spend' used to get wrongly mapped to end_date (stealing the
+    alias meant for 'Flight End Date'), collapsing the 'Sweden' tracker
+    sheet's 3 IOs into garbage dates. This exercises the whole upload path
+    end to end — sheet auto-detection (skipping the empty 'Austria' sheet
+    and the non-tracker 'Look Up - Do Not Edit'/'Pacing Tracker - Links'
+    sheets), exact-match column mapping, the file's own =TODAY() header
+    cell as the reporting date, and the Setup-sheet snapshot spend_to_date
+    (there's no separate daily Spend sheet) — against the organiser's own
+    expected numbers."""
+    with open(PACING_SHEET_TEST_PATH, "rb") as f:
+        file_bytes = f.read()
+    filename = os.path.basename(PACING_SHEET_TEST_PATH)
+
+    report_date = agency_pacing.detect_report_date_from_header(file_bytes, filename)
+    assert report_date == date(2026, 12, 8), "=TODAY() cached value minus a day"
+
+    source = agency_pacing.ExcelPacingSource(file_bytes, filename)
+    classified = source.load()
+    assert classified["setup"]["sheet_used"] == "Sweden"
+    assert classified["setup"]["row_count"] == 3
+    assert classified["spend"] is None, "no separate daily Spend sheet in this file"
+
+    mapping, setup_canonical = agency_pacing.map_setup(classified["setup"])
+    by_field = {m["canonical_field"]: m["matched_column"] for m in mapping}
+    assert by_field["start_date"] == "Flight Start Date"
+    assert by_field["end_date"] == "Flight End Date"
+    assert by_field["total_budget"] == "Budgets (Flight Budget)"
+    assert by_field["spend_to_date"] == "Flight Spend"
+    assert setup_canonical is not None
+
+    result = agency_pacing.compute_pacing_table(setup_canonical, None, as_of=report_date)
+    assert len(result["rows"]) == 3, "one row per IO, never aggregated by advertiser"
+    assert result["flags"] == [], "spend_to_date snapshot must count as spend available"
+    assert result["is_snapshot_file"] is True
+
+    by_io = {str(r["io_id"]): r for r in result["rows"]}
+    assert set(by_io) == {"1032592606", "1032314852", "1032592603"}
+
+    passed = sum(1 for r in result["rows"] if r["days_passed"] == 16 and r["total_days"] == 28)
+    assert passed == 3, "16 of 28 days passed for every IO"
+
+    expected = {
+        "1032592606": (142904, 250000, 1.00, "On Track"),
+        "1032314852": (92611, 165001, 0.98, "On Track"),
+        "1032592603": (57107, 100000, 1.00, "On Track"),
+    }
+    for io_id, (spend, budget, pacing, status) in expected.items():
+        row = by_io[io_id]
+        assert round(row["spend_till_date"]) == spend
+        assert round(row["total_budget"]) == budget
+        assert round(row["pacing"], 2) == pacing
+        assert row["status"] == status
 
 
 def test_incidents_sheet_is_auto_detected_and_mapped():

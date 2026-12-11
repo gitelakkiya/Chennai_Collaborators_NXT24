@@ -23,6 +23,7 @@ PROVIDED_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "agentc
 class _FakeUploadedFile:
     def __init__(self, name: str, data: bytes):
         self.name = name
+        self.size = len(data)
         self._data = data
 
     def getvalue(self) -> bytes:

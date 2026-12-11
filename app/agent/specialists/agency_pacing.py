@@ -11,8 +11,9 @@ tomorrow it could be an API connector. The calculation functions below
 never touch a file or a byte; they only see the three canonical
 DataFrames load_pacing_source() returns.
 """
+import io
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -76,10 +77,51 @@ def _classify_all_sheets(file_bytes: bytes, filename: str) -> dict:
     classified = {"setup": None, "spend": None, "tracker": None, "incidents": None}
     for name in sheet_names:
         ing = generic_ingestion.load_uploaded_bytes(file_bytes, filename, sheet_name=name)
+        # An empty sheet (header row only, no data) is never a usable
+        # tracker/setup/spend source regardless of its shape or sheet
+        # order — skip it outright so a genuinely empty sheet never wins a
+        # role over a real one just by appearing earlier in the workbook.
+        if ing["row_count"] == 0:
+            continue
         role = _classify_sheet_role(ing["columns"])
         if role and classified[role] is None:
             classified[role] = ing
     return classified
+
+
+def detect_report_date_from_header(file_bytes: bytes, filename: str, sheet_name: str | None = None) -> date | None:
+    """If the sheet's header row holds a live =TODAY() formula cell, return
+    its cached value minus one day — the file's own "report as of"
+    reporting date (per the ask: Date shown = TODAY() - 1). Scans every
+    sheet when sheet_name is None (used before a Setup sheet is identified,
+    e.g. to default the dashboard's "as of" picker as soon as a file is
+    uploaded). Returns None for non-xlsx files, or when no such cell exists
+    — never raises, since this is a convenience default, not a requirement."""
+    if os.path.splitext(filename)[1].lower() not in (".xlsx", ".xlsm"):
+        return None
+    import openpyxl
+
+    try:
+        wb_formulas = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=False)
+        wb_values = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    except Exception:
+        return None
+
+    sheet_names = [sheet_name] if sheet_name else wb_formulas.sheetnames
+    for name in sheet_names:
+        if name not in wb_formulas.sheetnames:
+            continue
+        ws_f, ws_v = wb_formulas[name], wb_values[name]
+        if ws_f.max_row < 1:
+            continue
+        for cell_f, cell_v in zip(ws_f[1], ws_v[1]):
+            if isinstance(cell_f.value, str) and "TODAY(" in cell_f.value.upper():
+                val = cell_v.value
+                if isinstance(val, datetime):
+                    return val.date() - timedelta(days=1)
+                if isinstance(val, date):
+                    return val - timedelta(days=1)
+    return None
 
 
 def map_setup(ing: dict) -> tuple[list[dict], pd.DataFrame | None]:
@@ -186,8 +228,18 @@ def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
     for _, r in setup_df.iterrows():
         start_raw = r.get("start_date")
         end_raw = r.get("end_date")
-        start = normalization.parse_date_ambiguous(start_raw)["date"]
-        end = normalization.parse_date_ambiguous(end_raw)["date"]
+        # Pacing-specific type guard: a bare number mapped to a date field is
+        # never trusted as an Excel date serial here (unlike
+        # normalization.parse_date_ambiguous's general-purpose serial
+        # handling, used as-is by other pipelines) — a plain "start_date
+        # column full of numbers" is far more likely a mis-mapped column
+        # (e.g. an ID) than a genuine serial-stored date, so it's left
+        # unparsed and surfaces as "Skipped - could not parse" with the raw
+        # number shown, rather than silently becoming a date.
+        start = None if isinstance(start_raw, (int, float)) and not isinstance(start_raw, bool) \
+            else normalization.parse_date_ambiguous(start_raw)["date"]
+        end = None if isinstance(end_raw, (int, float)) and not isinstance(end_raw, bool) \
+            else normalization.parse_date_ambiguous(end_raw)["date"]
         if (start is None or end is None) and has_range_col and pd.notna(r.get("date_range")):
             split = normalization.parse_date_range(r.get("date_range"))
             start = start or split["start"]
@@ -197,6 +249,13 @@ def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
             if end_raw is None or (isinstance(end_raw, float) and pd.isna(end_raw)):
                 end_raw = r.get("date_range")
         budget = normalization.parse_currency(r.get("total_budget"))["amount"]
+        # A cumulative spend-to-date figure living on the Setup sheet itself
+        # (a "snapshot" file, with no separate daily Spend upload) — used by
+        # compute_pacing_table as a fallback manual_spend_till_date only when
+        # no daily Spend-sheet rows matched this account, so a genuine daily
+        # Spend sheet (when one exists) is never shadowed by a stale snapshot.
+        spend_to_date = (normalization.parse_currency(r.get("spend_to_date"))["amount"]
+                         if "spend_to_date" in setup_df.columns else None)
         rows.append({
             "account": r.get("account"), "io_id": _opt(r.get("io_id")),
             "platform": _opt(r.get("platform")), "market": _opt(r.get("market")), "brand": _opt(r.get("brand")),
@@ -205,6 +264,7 @@ def normalize_setup(setup_df: pd.DataFrame | None) -> list[dict]:
             "target_ctr": normalization.parse_percentage(r.get("target_ctr")),
             "start_date_raw": start_raw, "end_date_raw": end_raw, "total_budget_raw": r.get("total_budget"),
             "source": "Uploaded", "manual_spend_till_date": None, "manual_daily_spend": None,
+            "spend_to_date": spend_to_date,
         })
     return rows
 
@@ -461,16 +521,43 @@ def compute_pacing_table(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame |
                              "market": s.get("market"), "source": s.get("source", "Uploaded"),
                              "raw_value": raw_value if raw_present else None, "status": status})
             continue
+        # Type guard: a flight ending before it starts, or spanning more
+        # than 2 years, is almost certainly a bad/mis-mapped date rather
+        # than a real flight — flagged for a human to check, with no
+        # pacing math attempted on it (never a guessed Days Passed/Pacing).
+        if s["end_date"] < s["start_date"] or (s["end_date"] - s["start_date"]).days > 730:
+            join_kinds.add(_join_key(s)[0])
+            rows.append({
+                "date": as_of, "market": s.get("market"), "platform": s.get("platform"), "account": s["account"],
+                "brand": s.get("brand"), "io_id": s.get("io_id"), "start_date": s["start_date"],
+                "end_date": s["end_date"], "total_budget": s["total_budget"], "source": s.get("source", "Uploaded"),
+                "total_days": None, "days_passed": None, "days_remaining": None, "planned_daily_budget": None,
+                "flight_status": "Check dates", "forecasted_spend": None, "spend_available": False,
+                "spend_till_date": None, "avg_daily_budget_needed": None, "daily_spend": None, "pacing": None,
+                "budget_difference": None, "projected_spend": None, "projected_over_under": None,
+                "status": "Check dates", "underdelivery_risk": False, "overspend_risk": False,
+                "target_cpa": s.get("target_cpa"), "target_ctr": s.get("target_ctr"), "is_snapshot_spend": False,
+            })
+            continue
         join_kinds.add(_join_key(s)[0])
         account_spend = _spend_for(clean_spend, s["account"], s.get("platform"), s.get("io_id"))
+        # A snapshot spend_to_date (from the Setup sheet itself) only steps in
+        # when no daily Spend-sheet rows actually matched this account — a
+        # real daily match always wins.
+        manual_till_date = s.get("manual_spend_till_date")
+        used_snapshot_spend = False
+        if manual_till_date is None and account_spend.empty and s.get("spend_to_date") is not None:
+            manual_till_date = s["spend_to_date"]
+            used_snapshot_spend = True
         row = compute_pacing_row(
             s["account"], s.get("platform"), s.get("market"), s.get("brand"), s["start_date"], s["end_date"],
             s["total_budget"], account_spend, as_of,
-            manual_spend_till_date=s.get("manual_spend_till_date"), manual_daily_spend=s.get("manual_daily_spend"),
+            manual_spend_till_date=manual_till_date, manual_daily_spend=s.get("manual_daily_spend"),
             source=s.get("source", "Uploaded"), io_id=s.get("io_id"),
         )
         row["target_cpa"] = s.get("target_cpa")
         row["target_ctr"] = s.get("target_ctr")
+        row["is_snapshot_spend"] = used_snapshot_spend
         rows.append(row)
         if not row["spend_available"]:
             flags.append({"account": s["account"], "platform": s.get("platform"), "flag": "no_spend_data",
@@ -480,7 +567,13 @@ def compute_pacing_table(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame |
     # way, name otherwise (mixed files are common: some rows carry an ID,
     # some don't).
     joined_on = "ID" if "id" in join_kinds else ("name" if join_kinds else None)
-    return {"rows": rows, "skipped": skipped, "flags": flags, "as_of": as_of, "joined_on": joined_on}
+    # True when at least one row's spend came from a Setup-sheet snapshot
+    # (spend_to_date) rather than any daily Spend-sheet rows — tells the UI
+    # to say "snapshot file (no daily data)" instead of implying daily
+    # spend/anomaly detection ran and found nothing.
+    is_snapshot_file = any(r.get("is_snapshot_spend") for r in rows)
+    return {"rows": rows, "skipped": skipped, "flags": flags, "as_of": as_of, "joined_on": joined_on,
+            "is_snapshot_file": is_snapshot_file}
 
 
 def detect_unplanned_spend(setup_df: pd.DataFrame | None, spend_df: pd.DataFrame | None,

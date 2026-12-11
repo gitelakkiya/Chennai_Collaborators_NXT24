@@ -70,11 +70,17 @@ CANONICAL_SCHEMAS = {
         "account": {"required": True, "aliases": [
             "campaign", "campaign name", "account name", "account", "advertiser"]},
         "start_date": {"required": True, "aliases": [
-            "start date", "flight start", "start", "from", "begin", "begin date", "launch", "launch date"]},
+            "flight start date", "start date", "flight start", "start", "from", "begin", "begin date",
+            "launch", "launch date"]},
+        # "flight end date" is listed first for the same reason — without an
+        # exact alias for it, "Flight End Date" previously lost pass-1 and
+        # fell into fuzzy matching, where "Flight Spend" (sharing the
+        # "flight " prefix) could out-score it against the "flight end" alias.
         "end_date": {"required": True, "aliases": [
-            "end date", "flight end", "end", "to", "until", "campaign end", "finish", "finish date"]},
+            "flight end date", "end date", "flight end", "end", "to", "until", "campaign end",
+            "finish", "finish date"]},
         "total_budget": {"required": True, "aliases": [
-            "total budget", "budget", "flight budget", "booked budget"]},
+            "budgets flight budget", "total budget", "budget", "flight budget", "booked budget"]},
         # Stable ID, preferred over name-matching when both Setup and
         # Performance sheets carry it (see agency_pacing._join_key).
         "io_id": {"required": False, "aliases": [
@@ -84,6 +90,11 @@ CANONICAL_SCHEMAS = {
         "brand": {"required": False, "aliases": ["brand"]},
         "target_cpa": {"required": False, "aliases": ["target cpa", "cpa target", "target cost per acquisition"]},
         "target_ctr": {"required": False, "aliases": ["target ctr", "ctr target", "target click through rate"]},
+        # A cumulative "spend so far" figure living on the Setup sheet itself
+        # (e.g. "Flight Spend") — used when there's no separate daily Spend
+        # sheet at all (a snapshot file); see agency_pacing._spend_for.
+        "spend_to_date": {"required": False, "aliases": [
+            "flight spend", "spend to date", "spend", "delivered spend", "amount spent", "actual spend"]},
         # A single column holding both flight dates as a range ("01/12/2026
         # - 31/12/2026", "1-31 Dec 2026") instead of two separate columns —
         # optional because most files have start_date/end_date already;

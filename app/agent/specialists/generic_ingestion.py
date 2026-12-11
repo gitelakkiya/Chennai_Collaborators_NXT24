@@ -54,6 +54,14 @@ def detect_header_row(raw: pd.DataFrame) -> int:
     return scores[0][1] if scores else 0
 
 
+def _header_text(c) -> str:
+    """A header cell is only ever a text label. A non-text value sitting in
+    the header row (e.g. a live =TODAY() formula cell, read back as its
+    cached datetime) is noise, not a column name — ignored here rather than
+    stringified into a bogus "column"."""
+    return str(c).strip() if isinstance(c, str) and c.strip() else ""
+
+
 def _merge_multirow_header(raw: pd.DataFrame, header_row: int) -> list[str]:
     """If the row immediately above the detected header looks like a partial
     group header (fewer non-null cells than the header row itself, e.g.
@@ -62,17 +70,17 @@ def _merge_multirow_header(raw: pd.DataFrame, header_row: int) -> list[str]:
     Amount". Otherwise just use the header row as-is."""
     header = raw.iloc[header_row]
     if header_row == 0:
-        return [str(c).strip() if pd.notna(c) else f"col_{i}" for i, c in enumerate(header)]
+        return [_header_text(c) or f"col_{i}" for i, c in enumerate(header)]
 
     above = raw.iloc[header_row - 1]
     if above.notna().sum() == 0 or above.notna().sum() >= header.notna().sum():
-        return [str(c).strip() if pd.notna(c) else f"col_{i}" for i, c in enumerate(header)]
+        return [_header_text(c) or f"col_{i}" for i, c in enumerate(header)]
 
     above_filled = above.ffill()
     cols = []
     for i, c in enumerate(header):
-        base = str(c).strip() if pd.notna(c) else ""
-        prefix = str(above_filled.iloc[i]).strip() if pd.notna(above_filled.iloc[i]) else ""
+        base = _header_text(c)
+        prefix = _header_text(above_filled.iloc[i])
         combined = f"{prefix} {base}".strip() if prefix and prefix != base else (base or f"col_{i}")
         cols.append(combined or f"col_{i}")
     return cols
