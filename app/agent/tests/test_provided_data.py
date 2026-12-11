@@ -3,6 +3,8 @@ pass/fail/can't-check counts, pacing status, and anomaly detection accuracy
 must stay stable — any change in these numbers means either the source files
 changed or a real regression was introduced.
 """
+from datetime import date
+
 from specialists import pacing_engine, provided_data, synthetic_monitoring
 
 
@@ -42,10 +44,16 @@ def test_unmatched_line_reported_not_dropped():
 
 
 def test_pacing_status_for_matched_lines():
+    """Pinned to a fixed as_of date within the real IOs' flight window
+    (spend-to-date in the provided pacing doc is static, so pacing status
+    otherwise drifts as real-world "today" advances past the flight)."""
     mp_df = provided_data.load_media_plan()
     dsp = provided_data.load_dsp_export()
     matches = provided_data.match_media_plan_to_dsp(mp_df, dsp["io"]).to_dict("records")
-    pacing = {p["mp_row_id"]: p["status"] for p in pacing_engine.compute_pacing(matches, dsp["io"])}
+    pacing = {
+        p["mp_row_id"]: p["status"]
+        for p in pacing_engine.compute_pacing(matches, dsp["io"], as_of=date(2026, 12, 5))
+    }
     assert pacing["MP-row35"] == "On pace"
     assert pacing["MP-row38"] == "On pace"
     assert pacing["MP-row64"] == "Can't check"
